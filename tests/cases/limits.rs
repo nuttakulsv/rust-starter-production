@@ -1,0 +1,197 @@
+//! Rate limits and admission on a real listener: Go's TestProductionSettings,
+//! TestParallelRateLimit and the admission capacity test.
+use crate::{
+    support::{
+        Starter,
+        api::{ALLOWED_ORIGIN, Api, Raw, Reply, at_once, expect, send},
+        client,
+        cluster::{Case, Cluster},
+    },
+    wire::expect_cors,
+};
+use rust_starter_production::httpx::problem::Problem;
+use serde_json::json;
+use std::{
+    path::Path,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub async fn cases(cluster: &Cluster) {
+    let case = cluster.case().await;
+    let dir = tempfile::tempdir().unwrap();
+    production_settings(&case, dir.path()).await;
+    parallel_rate_limit(&case, dir.path()).await;
+    admission(&case, dir.path()).await;
+    cluster.drop_case(case).await;
+    println!(
+        "limits: auth quota on decoded paths, exactly 40 of 100 parallel requests, admission capacity and recovery passed"
+    );
+}
+
+async fn start(case: &Case, dir: &Path, env: &[(&str, &str)]) -> (Starter, Api) {
+    let mut starter = Starter::spawn_with(dir, &case.url, false, env);
+    starter.wait_ready(&client()).await;
+    let api = Api::new(vec![starter.public("")]);
+    (starter, api)
+}
+
+/// The window is the epoch minute: keep a burst inside one.
+async fn away_from_minute_boundary() {
+    let into = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        % 60_000;
+    if into > 50_000 {
+        tokio::time::sleep(Duration::from_millis((60_100 - into) as u64)).await;
+    }
+}
+
+async fn production_settings(case: &Case, dir: &Path) {
+    let (mut starter, api) = start(case, dir, &[("AUTH_RATE_LIMIT_MAX", "2")]).await;
+    away_from_minute_boundary().await;
+    let login = async |path: &str| {
+        send(
+            api.client
+                .post(api.url(0, path))
+                .header("origin", ALLOWED_ORIGIN)
+                .json(&json!({"email": "nobody@example.com", "password": "whatever"})),
+        )
+        .await
+    };
+    for _ in 0..2 {
+        expect(
+            &login("/v1/auth/login").await,
+            401,
+            "AUTH_INVALID_CREDENTIALS",
+        );
+    }
+    // An encoded spelling of an auth route is still charged to its budget.
+    let r = login("/v1/%61uth/login").await;
+    expect(&r, 429, "TOO_MANY_REQUESTS");
+    expect_cors(&r);
+    let retry: u64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1..=60).contains(&retry), "Retry-After={retry}");
+    assert_eq!(r.json()["instance"], "/v1/%61uth/login");
+    for (path, status) in [("/health/live", 200), ("/docs/json", 404), ("/docs", 404)] {
+        let r = send(api.client.get(api.url(0, path))).await;
+        assert_eq!(r.status, status, "{path}");
+    }
+    starter.stop();
+}
+
+async fn parallel_rate_limit(case: &Case, dir: &Path) {
+    let (mut starter, api) = start(case, dir, &[("RATE_LIMIT_MAX", "40")]).await;
+    away_from_minute_boundary().await;
+    let replies = at_once(100, |_| send(api.client.get(api.url(0, "/v1/users/me")))).await;
+    let (mut admitted, mut limited) = (0, 0);
+    for r in &replies {
+        if r.status == 401 {
+            expect(r, 401, "AUTH_TOKEN_MISSING");
+            admitted += 1;
+        } else {
+            expect(r, 429, "TOO_MANY_REQUESTS");
+            limited += 1;
+        }
+    }
+    assert_eq!((admitted, limited), (40, 60));
+    starter.stop();
+}
+
+const BODY: &str = r#"{"refreshToken":"unknown-token"}"#;
+
+/// Starts a logout whose body stops halfway, so its handler holds a permit.
+async fn hold(base: &str) -> Raw {
+    let head = format!(
+        "POST /v1/auth/logout HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+        BODY.len(),
+        &BODY[..10]
+    );
+    Raw::open(base, head.as_bytes()).await
+}
+
+async fn probe(api: &Api) -> Reply {
+    send(
+        api.client
+            .get(api.url(0, "/v1/users/me"))
+            .header("x-request-id", "admission.probe"),
+    )
+    .await
+}
+
+/// Probes until every permit is taken; nothing but the held requests is in
+/// flight, so a 503 shows they were all admitted.
+async fn until_full(api: &Api) -> Reply {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = probe(api).await;
+        if r.status == 503 {
+            return r;
+        }
+        expect(&r, 401, "AUTH_TOKEN_MISSING");
+        assert!(
+            Instant::now() < deadline,
+            "held requests never filled the gate"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn admission(case: &Case, dir: &Path) {
+    const MAX: usize = 4;
+    let (mut starter, api) = start(case, dir, &[("MAX_IN_FLIGHT", "4")]).await;
+    let base = api.url(0, "");
+    let mut held = Vec::new();
+    for _ in 0..MAX {
+        held.push(hold(&base).await);
+    }
+    let r = until_full(&api).await;
+    expect(&r, 503, "SERVICE_UNAVAILABLE");
+    assert_eq!(r.detail, "Too many requests, try again later");
+    assert_eq!(r.headers["retry-after"], "1");
+    assert_eq!(r.headers["x-request-id"], "admission.probe");
+    assert_eq!(r.headers["x-content-type-options"], "nosniff");
+    assert_eq!(r.headers["x-frame-options"], "DENY");
+    let problem: Problem = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(
+        (&*problem.kind, &*problem.title, problem.status),
+        ("about:blank", "Service Unavailable", 503)
+    );
+    assert_eq!(
+        (&*problem.instance, &*problem.request_id),
+        ("/v1/users/me", "admission.probe")
+    );
+    for path in ["/health/ready", "/health/live", "/.well-known/jwks.json"] {
+        let r = send(api.client.get(api.url(0, path))).await;
+        assert_eq!(r.status, 200, "{path} at capacity");
+    }
+    // Two finish normally; the other two clients disconnect mid-body.
+    for raw in held.drain(..2) {
+        expect(&raw.finish(&BODY.as_bytes()[10..]).await, 204, "");
+    }
+    held.clear();
+    // Recovered when a fresh set of MAX is admitted together again.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut held = Vec::new();
+        for _ in 0..MAX {
+            held.push(hold(&base).await);
+        }
+        expect(&until_full(&api).await, 503, "SERVICE_UNAVAILABLE");
+        let mut statuses = Vec::new();
+        for raw in held {
+            statuses.push(raw.finish(&BODY.as_bytes()[10..]).await.status);
+        }
+        if statuses.iter().all(|s| *s == 204) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "permits of disconnected clients were not returned: {statuses:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    expect(&probe(&api).await, 401, "AUTH_TOKEN_MISSING");
+    starter.stop();
+}

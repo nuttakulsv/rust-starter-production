@@ -1,16 +1,29 @@
 #[path = "cases/durability.rs"]
 mod durability;
+#[path = "cases/limits.rs"]
+mod limits;
 #[path = "cases/postgres.rs"]
 mod postgres;
 #[path = "cases/races.rs"]
 mod races;
+#[path = "cases/security.rs"]
+mod security;
 #[path = "cases/sessions.rs"]
 mod sessions;
 mod support;
 #[path = "cases/wire.rs"]
 mod wire;
 
-const GROUPS: [&str; 5] = ["bootstrap", "postgres", "sessions", "durability", "races"];
+const GROUPS: [&str; 8] = [
+    "bootstrap",
+    "postgres",
+    "sessions",
+    "durability",
+    "races",
+    "wire",
+    "security",
+    "limits",
+];
 
 use std::{io::Write, process::ExitCode, time::Duration};
 
@@ -73,6 +86,15 @@ fn main() -> ExitCode {
         }
         if selected("races") {
             races::cases(&cluster).await;
+        }
+        if selected("wire") {
+            wire::cases(&cluster).await;
+        }
+        if selected("security") {
+            security::cases(&cluster).await;
+        }
+        if selected("limits") {
+            limits::cases(&cluster).await;
         }
         // Last: it stops and restarts the cluster.
         if selected("postgres") {

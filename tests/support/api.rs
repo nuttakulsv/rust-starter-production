@@ -4,15 +4,23 @@ use super::{
     cluster::{Case, Cluster},
 };
 use ed25519_dalek::SigningKey;
-use reqwest::{Method, header::HeaderMap};
+use reqwest::{
+    Method,
+    header::{HeaderMap, HeaderName, HeaderValue},
+};
 use rust_starter_production::{identity::TokenPair, token};
 use serde_json::{Value, json};
 use std::{future::Future, time::Duration};
 use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
 use uuid::Uuid;
 
 pub const ORIGINAL_PASSWORD: &str = "correct-horse-battery";
 pub const SEED_ADMIN: &str = "seed-admin@example.com";
+pub const ALLOWED_ORIGIN: &str = "https://app.example.com";
 
 pub struct Reply {
     pub status: u16,
@@ -29,13 +37,94 @@ impl Reply {
     }
 }
 
+/// Sends a prepared request and reads the whole reply.
+pub async fn send(request: reqwest::RequestBuilder) -> Reply {
+    let response = request.send().await.expect("HTTP request");
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = response.bytes().await.expect("HTTP body").to_vec();
+    reply(status, headers, body)
+}
+
+fn reply(status: u16, headers: HeaderMap, body: Vec<u8>) -> Reply {
+    let json = headers
+        .get("content-type")
+        .is_some_and(|v| v.to_str().unwrap_or_default().contains("json"));
+    let value: Value = if json && !body.is_empty() {
+        serde_json::from_slice(&body).expect("JSON body")
+    } else {
+        Value::Null
+    };
+    Reply {
+        status,
+        headers,
+        pair: serde_json::from_value(value.clone()).ok(),
+        code: value["errorCode"].as_str().unwrap_or_default().into(),
+        detail: value["detail"].as_str().unwrap_or_default().into(),
+        body,
+    }
+}
+
+/// A hand-written HTTP/1.1 exchange, for what reqwest will not send: a
+/// chunked body, a partial body, a declared length with no body.
+pub struct Raw(TcpStream);
+
+impl Raw {
+    /// Opens a connection to `base` (`http://host:port`) and writes `bytes`.
+    pub async fn open(base: &str, bytes: &[u8]) -> Self {
+        let mut stream = TcpStream::connect(base.strip_prefix("http://").unwrap())
+            .await
+            .expect("connect");
+        stream.write_all(bytes).await.expect("write request");
+        Self(stream)
+    }
+
+    /// Writes `rest` and reads until the server closes the connection; the
+    /// request must carry `Connection: close`.
+    pub async fn finish(mut self, rest: &[u8]) -> Reply {
+        // A server that has already answered may have closed its side.
+        let _ = self.0.write_all(rest).await;
+        let mut bytes = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(15), self.0.read_to_end(&mut bytes))
+            .await
+            .expect("reply deadline");
+        let end = bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("reply head");
+        let head = std::str::from_utf8(&bytes[..end]).unwrap();
+        let mut lines = head.split("\r\n");
+        let status = lines.next().unwrap().split(' ').nth(1).unwrap();
+        let mut headers = HeaderMap::new();
+        for line in lines {
+            let (name, value) = line.split_once(':').unwrap();
+            headers.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value.trim()).unwrap(),
+            );
+        }
+        reply(status.parse().unwrap(), headers, bytes[end + 4..].to_vec())
+    }
+}
+
 #[derive(Clone)]
 pub struct Api {
     bases: Vec<String>,
-    client: reqwest::Client,
+    pub client: reqwest::Client,
 }
 
 impl Api {
+    pub fn new(bases: Vec<String>) -> Self {
+        Self {
+            bases,
+            client: client(),
+        }
+    }
+
+    pub fn url(&self, replica: usize, path: &str) -> String {
+        format!("{}{path}", self.bases[replica % self.bases.len()])
+    }
+
     pub async fn request(
         &self,
         replica: usize,
@@ -44,34 +133,14 @@ impl Api {
         body: Option<Value>,
         authorization: &str,
     ) -> Reply {
-        let base = &self.bases[replica % self.bases.len()];
-        let mut request = self.client.request(method, format!("{base}{path}"));
+        let mut request = self.client.request(method, self.url(replica, path));
         if let Some(body) = body {
             request = request.json(&body);
         }
         if !authorization.is_empty() {
             request = request.header("authorization", authorization);
         }
-        let response = request.send().await.expect("HTTP request");
-        let status = response.status().as_u16();
-        let headers = response.headers().clone();
-        let body = response.bytes().await.expect("HTTP body").to_vec();
-        let json = headers
-            .get("content-type")
-            .is_some_and(|v| v.to_str().unwrap_or_default().contains("json"));
-        let value: Value = if json && !body.is_empty() {
-            serde_json::from_slice(&body).expect("JSON body")
-        } else {
-            Value::Null
-        };
-        Reply {
-            status,
-            headers,
-            pair: serde_json::from_value(value.clone()).ok(),
-            code: value["errorCode"].as_str().unwrap_or_default().into(),
-            detail: value["detail"].as_str().unwrap_or_default().into(),
-            body,
-        }
+        send(request).await
     }
 
     pub async fn post(&self, replica: usize, path: &str, body: Value, auth: &str) -> Reply {

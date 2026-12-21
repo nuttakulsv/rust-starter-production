@@ -169,7 +169,6 @@ mod tests {
                     Bearer { verifier, pool },
                     authenticate,
                 )),
-            1024,
         );
         for path in [
             "/v1/auth/register",
