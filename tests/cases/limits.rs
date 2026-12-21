@@ -132,39 +132,46 @@ async fn probe(api: &Api) -> Reply {
     .await
 }
 
-/// Probes until every permit is taken; nothing but the held requests is in
-/// flight, so a 503 shows they were all admitted.
-async fn until_full(api: &Api, metrics: &str) -> Reply {
-    let deadline = Instant::now() + Duration::from_secs(5);
+/// Waits until exactly `n` requests hold a permit, as the server reports it.
+/// Probing instead would race: a probe holding a permit for a moment can make
+/// the last held request arrive to a full gate and be refused.
+async fn in_flight(api: &Api, metrics: &str, n: usize) {
+    let want = format!("\nhttp_admission_in_flight {n}\n");
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let r = probe(api).await;
-        if r.status == 503 {
-            return r;
+        let scrape = send(api.client.get(metrics)).await.body;
+        let scrape = String::from_utf8_lossy(&scrape);
+        if scrape.contains(&want) {
+            return;
         }
-        expect(&r, 401, "AUTH_TOKEN_MISSING");
         if Instant::now() >= deadline {
-            let scrape = send(api.client.get(metrics)).await.body;
-            let gauges: Vec<_> = String::from_utf8_lossy(&scrape)
+            let gauges: Vec<_> = scrape
                 .lines()
                 .filter(|l| l.starts_with("http_admission"))
-                .map(str::to_owned)
                 .collect();
-            panic!("held requests never filled the gate: {gauges:?}");
+            panic!("expected {n} requests holding a permit: {gauges:?}");
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
+/// Opens MAX held requests one at a time, each admitted before the next.
+async fn fill(api: &Api, metrics: &str, max: usize) -> Vec<Raw> {
+    let base = api.url(0, "");
+    let mut held = Vec::new();
+    for n in 1..=max {
+        held.push(hold(&base).await);
+        in_flight(api, metrics, n).await;
+    }
+    held
+}
+
 async fn admission(at: &Fixture<'_>) {
     const MAX: usize = 4;
     let (mut starters, api) = start(at, &[("MAX_IN_FLIGHT", "4")]).await;
-    let base = api.url(0, "");
-    let mut held = Vec::new();
-    for _ in 0..MAX {
-        held.push(hold(&base).await);
-    }
     let metrics = starters.last().unwrap().management("/actuator/prometheus");
-    let r = until_full(&api, &metrics).await;
+    let mut held = fill(&api, &metrics, MAX).await;
+    let r = probe(&api).await;
     expect(&r, 503, "SERVICE_UNAVAILABLE");
     assert_eq!(r.detail, "Too many requests, try again later");
     assert_eq!(r.headers["retry-after"], "1");
@@ -184,35 +191,20 @@ async fn admission(at: &Fixture<'_>) {
         let r = send(api.client.get(api.url(0, path))).await;
         assert_eq!(r.status, 200, "{path} at capacity");
     }
-    // Two finish normally; the other two clients disconnect mid-body.
+    // Two finish normally; the other two clients disconnect mid-body, and
+    // every permit comes back.
     for raw in held.drain(..2) {
         expect(&raw.finish(&BODY.as_bytes()[10..]).await, 204, "");
     }
     held.clear();
-    // The disconnected clients' permits come back...
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !String::from_utf8_lossy(&send(api.client.get(&metrics)).await.body)
-        .contains("\nhttp_admission_in_flight 0\n")
-    {
-        assert!(
-            Instant::now() < deadline,
-            "permits of disconnected clients were not returned"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    // ...so a fresh set of MAX is admitted together again.
-    let mut held = Vec::new();
-    for _ in 0..MAX {
-        held.push(hold(&base).await);
-    }
-    expect(
-        &until_full(&api, &metrics).await,
-        503,
-        "SERVICE_UNAVAILABLE",
-    );
+    in_flight(&api, &metrics, 0).await;
+    // A fresh set of MAX is admitted together again.
+    let held = fill(&api, &metrics, MAX).await;
+    expect(&probe(&api).await, 503, "SERVICE_UNAVAILABLE");
     for raw in held {
         expect(&raw.finish(&BODY.as_bytes()[10..]).await, 204, "");
     }
+    in_flight(&api, &metrics, 0).await;
     expect(&probe(&api).await, 401, "AUTH_TOKEN_MISSING");
     stop_all(&mut starters);
 }
