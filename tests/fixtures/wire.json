@@ -1,0 +1,8 @@
+{
+  "type": "about:blank",
+  "title": "Not Found",
+  "status": 404,
+  "instance": "/unknown%2Fpath",
+  "errorCode": "NOT_FOUND",
+  "requestId": "web.42"
+}

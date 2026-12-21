@@ -1,0 +1,11 @@
+source	assertion	Rust case	fixture
+Go config_test.go	defaults, overrides, aggregate errors, targets, dotenv precedence	app::config::tests	-
+Go httpx_test.go	404/405, escaped path, request IDs, panic, JSON, validation	httpx::router::tests::whole_router_problems	-
+Go httpx_test.go	request ID first incoming, trace fallback	httpx::request_id::tests::first_header_and_trace_fallback	-
+Go httpx_test.go	UTF-16, Java strip, stable constraint order	httpx::validate::tests::java_semantics_and_stable_issues	-
+Go pool_test.go	URL formats and overrides	postgres::pool::tests::urls_and_overrides	-
+Go openapi_test.go	OpenAPI paths/schema plus docs switch	wire::bootstrap	assets/openapi.json
+Go design §7	operational routes, graceful readiness, management isolation	wire::bootstrap	assets/docs.html
+Go design §7	migrations idempotent/concurrent/checksum drift/rollback/history	postgres::cases	001_init.sql
+Rust design §5	DB-down readiness, persistence	postgres::cases	-
+Rust design §5	parent-death cleanup	postgres::parent_death	-
