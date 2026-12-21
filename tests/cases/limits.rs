@@ -134,7 +134,7 @@ async fn probe(api: &Api) -> Reply {
 
 /// Probes until every permit is taken; nothing but the held requests is in
 /// flight, so a 503 shows they were all admitted.
-async fn until_full(api: &Api) -> Reply {
+async fn until_full(api: &Api, metrics: &str) -> Reply {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let r = probe(api).await;
@@ -142,10 +142,15 @@ async fn until_full(api: &Api) -> Reply {
             return r;
         }
         expect(&r, 401, "AUTH_TOKEN_MISSING");
-        assert!(
-            Instant::now() < deadline,
-            "held requests never filled the gate"
-        );
+        if Instant::now() >= deadline {
+            let scrape = send(api.client.get(metrics)).await.body;
+            let gauges: Vec<_> = String::from_utf8_lossy(&scrape)
+                .lines()
+                .filter(|l| l.starts_with("http_admission"))
+                .map(str::to_owned)
+                .collect();
+            panic!("held requests never filled the gate: {gauges:?}");
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -158,7 +163,8 @@ async fn admission(at: &Fixture<'_>) {
     for _ in 0..MAX {
         held.push(hold(&base).await);
     }
-    let r = until_full(&api).await;
+    let metrics = starters.last().unwrap().management("/actuator/prometheus");
+    let r = until_full(&api, &metrics).await;
     expect(&r, 503, "SERVICE_UNAVAILABLE");
     assert_eq!(r.detail, "Too many requests, try again later");
     assert_eq!(r.headers["retry-after"], "1");
@@ -184,7 +190,6 @@ async fn admission(at: &Fixture<'_>) {
     }
     held.clear();
     // The disconnected clients' permits come back...
-    let metrics = starters.last().unwrap().management("/actuator/prometheus");
     let deadline = Instant::now() + Duration::from_secs(5);
     while !String::from_utf8_lossy(&send(api.client.get(&metrics)).await.body)
         .contains("\nhttp_admission_in_flight 0\n")
@@ -200,7 +205,11 @@ async fn admission(at: &Fixture<'_>) {
     for _ in 0..MAX {
         held.push(hold(&base).await);
     }
-    expect(&until_full(&api).await, 503, "SERVICE_UNAVAILABLE");
+    expect(
+        &until_full(&api, &metrics).await,
+        503,
+        "SERVICE_UNAVAILABLE",
+    );
     for raw in held {
         expect(&raw.finish(&BODY.as_bytes()[10..]).await, 204, "");
     }
