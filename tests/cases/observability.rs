@@ -204,6 +204,8 @@ pub async fn cases(cluster: &Cluster, topology: Topology) {
         "sqlx_pool_connections_total",
         "sqlx_pool_connections_idle",
         "sqlx_pool_connections_max",
+        #[cfg(target_os = "linux")]
+        "process_resident_memory_bytes",
     ] {
         assert!(
             public_metrics.contains(&format!("\n{name} ")),
