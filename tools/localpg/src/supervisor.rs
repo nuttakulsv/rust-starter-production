@@ -181,6 +181,11 @@ pub fn run(root: &Path, distribution: &Path) -> io::Result<()> {
                 "unix_socket_directories=",
                 "-c",
                 "password_encryption=scram-sha-256",
+                // Commits do not wait for fsync: a slow disk (CI runners have
+                // multi-second spikes) cannot stall a request, and an OS crash
+                // loses at most the last fraction of a second, never consistency.
+                "-c",
+                "synchronous_commit=off",
             ])
             .spawn()?;
         let mut owned = OwnedPostmaster {
