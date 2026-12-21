@@ -2,10 +2,10 @@
 //! TestParallelRateLimit and the admission capacity test.
 use crate::{
     support::{
-        Starter,
+        Starter, Topology,
         api::{ALLOWED_ORIGIN, Api, Raw, Reply, at_once, expect, send},
-        client,
         cluster::{Case, Cluster},
+        public_process, stop_all,
     },
     wire::expect_cors,
 };
@@ -16,27 +16,39 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub async fn cases(cluster: &Cluster) {
+pub async fn cases(cluster: &Cluster, topology: Topology) {
     let case = cluster.case().await;
     let dir = tempfile::tempdir().unwrap();
-    production_settings(&case, dir.path()).await;
-    parallel_rate_limit(&case, dir.path()).await;
-    admission(&case, dir.path()).await;
+    let at = Fixture {
+        topology,
+        case: &case,
+        dir: dir.path(),
+    };
+    production_settings(&at).await;
+    parallel_rate_limit(&at).await;
+    admission(&at).await;
     cluster.drop_case(case).await;
     println!(
-        "limits: auth quota on decoded paths, exactly 40 of 100 parallel requests, admission capacity and recovery passed"
+        "limits [{}]: auth quota on decoded paths, exactly 40 of 100 parallel requests, admission capacity and recovery passed",
+        topology.name()
     );
 }
 
-async fn start(case: &Case, dir: &Path, env: &[(&str, &str)]) -> (Starter, Api) {
-    let mut starter = Starter::spawn_with(dir, &case.url, false, env);
-    starter.wait_ready(&client()).await;
-    let api = Api::new(vec![starter.public("")]);
-    (starter, api)
+struct Fixture<'a> {
+    topology: Topology,
+    case: &'a Case,
+    dir: &'a Path,
+}
+
+/// A fresh public process with `env`, so each test has its own counters.
+async fn start(at: &Fixture<'_>, env: &[(&str, &str)]) -> (Vec<Starter>, Api) {
+    let starters = public_process(at.topology, at.case, at.dir, env).await;
+    let api = Api::new(vec![starters.last().unwrap().public("")]);
+    (starters, api)
 }
 
 /// The window is the epoch minute: keep a burst inside one.
-async fn away_from_minute_boundary() {
+pub async fn away_from_minute_boundary() {
     let into = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -47,8 +59,8 @@ async fn away_from_minute_boundary() {
     }
 }
 
-async fn production_settings(case: &Case, dir: &Path) {
-    let (mut starter, api) = start(case, dir, &[("AUTH_RATE_LIMIT_MAX", "2")]).await;
+async fn production_settings(at: &Fixture<'_>) {
+    let (mut starters, api) = start(at, &[("AUTH_RATE_LIMIT_MAX", "2")]).await;
     away_from_minute_boundary().await;
     let login = async |path: &str| {
         send(
@@ -77,11 +89,11 @@ async fn production_settings(case: &Case, dir: &Path) {
         let r = send(api.client.get(api.url(0, path))).await;
         assert_eq!(r.status, status, "{path}");
     }
-    starter.stop();
+    stop_all(&mut starters);
 }
 
-async fn parallel_rate_limit(case: &Case, dir: &Path) {
-    let (mut starter, api) = start(case, dir, &[("RATE_LIMIT_MAX", "40")]).await;
+async fn parallel_rate_limit(at: &Fixture<'_>) {
+    let (mut starters, api) = start(at, &[("RATE_LIMIT_MAX", "40")]).await;
     away_from_minute_boundary().await;
     let replies = at_once(100, |_| send(api.client.get(api.url(0, "/v1/users/me")))).await;
     let (mut admitted, mut limited) = (0, 0);
@@ -95,7 +107,7 @@ async fn parallel_rate_limit(case: &Case, dir: &Path) {
         }
     }
     assert_eq!((admitted, limited), (40, 60));
-    starter.stop();
+    stop_all(&mut starters);
 }
 
 const BODY: &str = r#"{"refreshToken":"unknown-token"}"#;
@@ -138,9 +150,9 @@ async fn until_full(api: &Api) -> Reply {
     }
 }
 
-async fn admission(case: &Case, dir: &Path) {
+async fn admission(at: &Fixture<'_>) {
     const MAX: usize = 4;
-    let (mut starter, api) = start(case, dir, &[("MAX_IN_FLIGHT", "4")]).await;
+    let (mut starters, api) = start(at, &[("MAX_IN_FLIGHT", "4")]).await;
     let base = api.url(0, "");
     let mut held = Vec::new();
     for _ in 0..MAX {
@@ -193,5 +205,5 @@ async fn admission(case: &Case, dir: &Path) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     expect(&probe(&api).await, 401, "AUTH_TOKEN_MISSING");
-    starter.stop();
+    stop_all(&mut starters);
 }

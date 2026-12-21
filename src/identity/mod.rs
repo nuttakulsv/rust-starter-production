@@ -1,5 +1,7 @@
 //! Credentials and refresh-session transactions.
+pub mod client;
 pub mod password;
+pub mod private;
 pub mod routes;
 mod seed;
 pub mod service;
@@ -39,10 +41,13 @@ pub struct ChangePasswordInput {
     pub claims: Claims,
     pub current_password: String,
     pub new_password: String,
+    /// The caller's `Authorization` header, which the api target forwards
+    /// for identity to verify itself. Empty in identity.
+    pub user_authorization: String,
 }
 
 /// Business and capacity failures with their HTTP contract.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     EmailTaken,
     Credentials,
@@ -53,11 +58,16 @@ pub enum Failure {
     HashCapacity,
     TokenInvalid,
     Internal,
+    /// Identity unreachable, timed out, or answering out of contract.
+    Unavailable,
+    /// Identity's own problem answer, passed through by the api target.
+    Remote(Box<Problem>),
 }
 
 impl Failure {
-    pub fn problem(self) -> (StatusCode, &'static str, &'static str) {
-        match self {
+    fn problem(&self) -> Problem {
+        let (status, code, detail) = match self {
+            Self::Remote(problem) => return (**problem).clone(),
             Self::EmailTaken => (
                 StatusCode::CONFLICT,
                 "AUTH_EMAIL_TAKEN",
@@ -103,7 +113,13 @@ impl Failure {
                 "INTERNAL_SERVER_ERROR",
                 "Something went wrong on our side.",
             ),
-        }
+            Self::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "Identity service unavailable",
+            ),
+        };
+        Problem::new(status, code, detail)
     }
 }
 
@@ -121,23 +137,29 @@ impl From<tokio::time::error::Elapsed> for Failure {
     }
 }
 
+// Headers follow the problem, as Go's writeFailure, so a remote answer
+// gets the same ones as the local failure it stands for.
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
-        let (status, code, detail) = self.problem();
-        let mut response = Problem::new(status, code, detail).into_response();
-        match self {
-            Self::Internal => tracing::error!("Identity operation failed"),
-            Self::HashCapacity => {
-                response
-                    .headers_mut()
-                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-            }
-            Self::TokenInvalid => {
-                response
-                    .headers_mut()
-                    .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-            }
-            _ => (),
+        if self == Self::Internal {
+            tracing::error!("Identity operation failed");
+        }
+        let problem = self.problem();
+        let retry = problem.status == 503;
+        let challenge = matches!(
+            problem.error_code.as_str(),
+            "AUTH_TOKEN_INVALID" | "AUTH_TOKEN_EXPIRED" | "AUTH_TOKEN_MISSING"
+        );
+        let mut response = problem.into_response();
+        if retry {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        if challenge {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
         response
     }
@@ -163,36 +185,52 @@ impl Default for Metrics {
     }
 }
 
-/// The public routes' session backend. A split deployment adds a remote variant.
+/// The public routes' session backend: the service in this process (`all`,
+/// `identity`) or identity's private routes (`api`). `request_id` is
+/// forwarded to identity.
 #[derive(Clone)]
 pub enum Sessions {
     Local(Arc<Service>),
+    Remote(Arc<client::Remote>),
 }
 
 impl Sessions {
-    pub async fn register(&self, input: RegisterInput) -> Result<TokenPair, Failure> {
+    pub async fn register(
+        &self,
+        input: RegisterInput,
+        request_id: &str,
+    ) -> Result<TokenPair, Failure> {
         match self {
             Self::Local(service) => service.register(input).await,
+            Self::Remote(remote) => remote.register(input, request_id).await,
         }
     }
-    pub async fn login(&self, input: LoginInput) -> Result<TokenPair, Failure> {
+    pub async fn login(&self, input: LoginInput, request_id: &str) -> Result<TokenPair, Failure> {
         match self {
             Self::Local(service) => service.login(input).await,
+            Self::Remote(remote) => remote.login(input, request_id).await,
         }
     }
-    pub async fn refresh(&self, raw: &str) -> Result<TokenPair, Failure> {
+    pub async fn refresh(&self, raw: &str, request_id: &str) -> Result<TokenPair, Failure> {
         match self {
             Self::Local(service) => service.refresh(raw).await,
+            Self::Remote(remote) => remote.refresh(raw, request_id).await,
         }
     }
-    pub async fn logout(&self, raw: &str) -> Result<(), Failure> {
+    pub async fn logout(&self, raw: &str, request_id: &str) -> Result<(), Failure> {
         match self {
             Self::Local(service) => service.logout(raw).await,
+            Self::Remote(remote) => remote.logout(raw, request_id).await,
         }
     }
-    pub async fn change_password(&self, input: ChangePasswordInput) -> Result<TokenPair, Failure> {
+    pub async fn change_password(
+        &self,
+        input: ChangePasswordInput,
+        request_id: &str,
+    ) -> Result<TokenPair, Failure> {
         match self {
             Self::Local(service) => service.change_password(input).await,
+            Self::Remote(remote) => remote.change_password(input, request_id).await,
         }
     }
 }

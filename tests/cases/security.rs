@@ -1,6 +1,7 @@
 //! Port of Go's test/e2e/security_test.go and permissions_test.go.
 use crate::{
     support::{
+        Topology,
         api::{Api, ORIGINAL_PASSWORD, Replicas, bearer, expect, expect_pair, unique_email},
         cluster::{Case, Cluster},
     },
@@ -14,8 +15,8 @@ use rust_starter_production::users::store;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-pub async fn cases(cluster: &Cluster) {
-    let replicas = Replicas::start(cluster).await;
+pub async fn cases(cluster: &Cluster, topology: Topology) {
+    let replicas = Replicas::start(cluster, topology).await;
     let api = &replicas.api;
     attack_bearer_tokens(api).await;
     registration_mass_assignment(api).await;
@@ -23,7 +24,8 @@ pub async fn cases(cluster: &Cluster) {
     restricted_api_role(&replicas.case).await;
     replicas.stop(cluster).await;
     println!(
-        "security: forged bearers, mass assignment, deep JSON, SQL-looking input and API role grants passed"
+        "security [{}]: forged bearers, mass assignment, deep JSON, SQL-looking input and API role grants passed",
+        topology.name()
     );
 }
 
@@ -135,36 +137,10 @@ async fn json_and_sql(api: &Api) {
 }
 
 /// The split API's role (deploy/roles.sql) can run the users queries and
-/// nothing beyond its column grants.
+/// nothing beyond its column grants. In `split` the api processes already
+/// run as this role.
 async fn restricted_api_role(case: &Case) {
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'starter_api')")
-            .fetch_one(&case.pool)
-            .await
-            .unwrap();
-    // Roles are cluster-wide; grants are per database.
-    let roles: String = include_str!("../../deploy/roles.sql")
-        .lines()
-        .filter(|line| !(exists && line.starts_with("CREATE ROLE")))
-        .collect::<Vec<_>>()
-        .join("\n");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(roles))
-        .execute(&case.pool)
-        .await
-        .unwrap();
-    // A UUID's simple form is hex only, safe to inline: ALTER ROLE takes no
-    // bind parameters.
-    let password = Uuid::new_v4().simple().to_string();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "ALTER ROLE starter_api PASSWORD '{password}'"
-    )))
-    .execute(&case.pool)
-    .await
-    .unwrap();
-    let mut url = reqwest::Url::parse(&case.url).unwrap();
-    url.set_username("starter_api").unwrap();
-    url.set_password(Some(&password)).unwrap();
-    let pool = crate::support::cluster::pool(url.as_str()).await;
+    let pool = crate::support::cluster::pool(&case.restricted_url().await).await;
     let role: String = sqlx::query_scalar("SELECT current_user::text")
         .fetch_one(&pool)
         .await

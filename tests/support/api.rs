@@ -1,7 +1,8 @@
 //! Public API helpers mirroring Go's test/e2e/harness_test.go.
 use super::{
-    Starter, client,
+    Starter, Topology, client,
     cluster::{Case, Cluster},
+    stop_all,
 };
 use ed25519_dalek::SigningKey;
 use reqwest::{
@@ -274,8 +275,9 @@ pub async fn spin(duration: Duration) {
     }
 }
 
-/// Two `all` replicas with independent pools over one fresh database, so the
-/// same assertions also cover cross-process session races.
+/// Two public processes with independent pools over one fresh database, so
+/// the same assertions also cover cross-process session races. In `split`
+/// each is an `api` with its own `identity`, as Go's harness.
 pub struct Replicas {
     pub api: Api,
     pub case: Case,
@@ -284,19 +286,36 @@ pub struct Replicas {
 }
 
 impl Replicas {
-    pub async fn start(cluster: &Cluster) -> Self {
+    pub async fn start(cluster: &Cluster, topology: Topology) -> Self {
         let case = cluster.case().await;
         let directory = tempfile::tempdir().unwrap();
-        // Both start, migrate and seed the admin at the same time.
-        let mut starters: Vec<_> = (0..2)
-            .map(|_| Starter::spawn(directory.path(), &case.url, false))
-            .collect();
+        let dir = directory.path();
         let client = client();
+        // Both start, migrate and seed the admin at the same time.
+        let owner = |_| match topology {
+            Topology::All => Starter::spawn(dir, &case.url, false),
+            Topology::Split => Starter::identity(dir, &case.url, &[]),
+        };
+        let mut starters: Vec<_> = (0..2).map(owner).collect();
         for starter in &mut starters {
             starter.wait_ready(&client).await;
         }
+        if topology == Topology::Split {
+            let url = case.restricted_url().await;
+            let mut apis: Vec<_> = starters
+                .iter()
+                .map(|identity| Starter::api(dir, &url, &identity.public(""), &[]))
+                .collect();
+            for api in &mut apis {
+                api.wait_ready(&client).await;
+            }
+            starters.extend(apis);
+        }
         let api = Api {
-            bases: starters.iter().map(|s| s.public("")).collect(),
+            bases: starters[starters.len() - 2..]
+                .iter()
+                .map(|s| s.public(""))
+                .collect(),
             client,
         };
         Self {
@@ -314,12 +333,7 @@ impl Replicas {
     }
 
     pub async fn stop(mut self, cluster: &Cluster) {
-        for starter in &mut self.starters {
-            starter.terminate();
-        }
-        for starter in &mut self.starters {
-            starter.wait().unwrap();
-        }
+        stop_all(&mut self.starters);
         cluster.drop_case(self.case).await;
     }
 }

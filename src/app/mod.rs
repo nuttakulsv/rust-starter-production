@@ -10,8 +10,9 @@ use crate::{
         cors::{self, Cors},
         limiter::{self, Limiter},
     },
-    identity, postgres,
-    token::{self, bearer::Bearer},
+    identity::{self, client::Remote},
+    postgres,
+    token::{self, Keys, bearer::Bearer, cache::RemoteKeys},
     users,
 };
 use axum::{Router, middleware, routing::get};
@@ -43,8 +44,8 @@ pub fn init_logging(config: &Config) {
     std::panic::set_hook(Box::new(|_| tracing::error!("Unhandled panic")));
 }
 
-/// The local session backend and the bearer check of a process that owns
-/// the signing key (`all` and `identity`).
+/// The session backend and the bearer check: local in a process that owns
+/// the signing key (`all`, `identity`), remote in `api`.
 pub struct Auth {
     pub sessions: identity::Sessions,
     pub bearer: Bearer,
@@ -75,10 +76,35 @@ async fn local_identity(config: &Config, pool: PgPool) -> Result<Auth, RunError>
     Ok(Auth {
         sessions: identity::Sessions::Local(Arc::new(service)),
         bearer: Bearer {
-            verifier: Arc::new(token::Verifier::new(keys)),
+            keys: Keys::Local(Arc::new(token::Verifier::new(keys))),
             pool,
         },
     })
+}
+
+/// The api target: no key, sessions and public keys from identity over one
+/// shared client. Nothing is fetched until a request needs it.
+fn remote_identity(config: &Config, pool: PgPool) -> Result<(Auth, Arc<Remote>), RunError> {
+    let client = identity::client::http_client()
+        .map_err(|_| RunError::Identity("could not build the identity client"))?;
+    let base = config
+        .identity_url
+        .as_ref()
+        .ok_or(RunError::Identity("IDENTITY_URL is required"))?
+        .as_str()
+        .trim_end_matches('/');
+    let remote = Remote::new(base, client.clone(), &config.internal_token).ok_or(
+        RunError::Identity("INTERNAL_TOKEN is not a valid header value"),
+    )?;
+    let remote = Arc::new(remote);
+    let auth = Auth {
+        sessions: identity::Sessions::Remote(remote.clone()),
+        bearer: Bearer {
+            keys: Keys::Remote(Arc::new(RemoteKeys::new(base, client))),
+            pool,
+        },
+    };
+    Ok((auth, remote))
 }
 
 pub fn routers(config: &Config, health: Health, auth: Option<Auth>) -> (Router, Router) {
@@ -92,9 +118,11 @@ pub fn routers(config: &Config, health: Health, auth: Option<Auth>) -> (Router, 
     if let Some(Auth { sessions, bearer }) = auth {
         public = public.route(
             "/.well-known/jwks.json",
-            get(token::jwks).with_state(bearer.verifier.clone()),
+            get(token::jwks).with_state(bearer.keys.clone()),
         );
-        if config.target == Target::All {
+        if config.target == Target::Identity {
+            public = public.merge(identity::private::routes(sessions, bearer.keys));
+        } else {
             // Authenticates before routing: an unknown private path without a
             // bearer is 401, with a valid one 404.
             public = public
@@ -106,8 +134,9 @@ pub fn routers(config: &Config, health: Health, auth: Option<Auth>) -> (Router, 
                 ));
         }
     }
-    // Inner to outer, as Go's run.go: bearer, rate limit, body limit, CORS,
-    // admission; the edge in `finish` wraps them all.
+    // Inner to outer, as Go's run.go: bearer, rate limit, body limit, CORS
+    // (identity: the workload token instead), admission; the edge in
+    // `finish` wraps them all.
     if config.target != Target::Identity {
         let trusted = if config.trust_proxy == TrustProxy::Native {
             config.trusted_proxies.clone()
@@ -126,7 +155,13 @@ pub fn routers(config: &Config, health: Health, auth: Option<Auth>) -> (Router, 
         BodyLimit(config.body_limit),
         body::limit,
     ));
-    if config.target != Target::Identity {
+    if config.target == Target::Identity {
+        let expected = format!("Bearer {}", config.internal_token).into_bytes();
+        public = public.layer(middleware::from_fn_with_state(
+            Arc::<[u8]>::from(expected),
+            identity::private::authenticate_workload,
+        ));
+    } else {
         public = public.layer(middleware::from_fn_with_state(
             Cors::new(&config.cors_origins),
             cors::cors,
@@ -189,10 +224,13 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     } else {
         postgres::migrate(&pool).await?;
     }
+    let mut health = Health::new(pool.clone());
     let auth = if config.target == Target::Api {
-        None
+        let (auth, remote) = remote_identity(&config, pool.clone())?;
+        health.identity = Some(remote);
+        auth
     } else {
-        Some(local_identity(&config, pool.clone()).await?)
+        local_identity(&config, pool.clone()).await?
     };
     let public = TcpListener::bind(SocketAddr::new(config.bind_address, config.port)).await?;
     let management_address = if config.app_env == AppEnv::Dev {
@@ -203,8 +241,7 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     let management =
         TcpListener::bind(SocketAddr::new(management_address, config.management_port)).await?;
     tracing::info!(public = %public.local_addr()?, management = %management.local_addr()?, target = ?config.target, "Listening");
-    let health = Health::new(pool.clone());
-    let (main, admin) = routers(&config, health.clone(), auth);
+    let (main, admin) = routers(&config, health.clone(), Some(auth));
     let result = serve::serve(
         public,
         management,

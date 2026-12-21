@@ -1,12 +1,77 @@
 pub mod api;
 pub mod cluster;
+pub mod proxy;
 
+use cluster::Case;
 use std::{
     io,
     net::TcpListener,
+    path::Path,
     process::{Child, Command, Stdio},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
+
+/// `all`: every public process owns the key and the schema. `split`: each
+/// public process is an `api` with the restricted role, in front of an
+/// `identity` of its own; all of them share the case database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Topology {
+    All,
+    Split,
+}
+
+impl Topology {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Split => "split",
+        }
+    }
+}
+
+/// One INTERNAL_TOKEN per test run.
+pub fn internal_token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| rust_starter_production::app::dev_key::internal_token().unwrap())
+}
+
+/// One public process, ready: an `all` replica, or an `api` after the
+/// `identity` it calls. The public one is last.
+pub async fn public_process(
+    topology: Topology,
+    case: &Case,
+    directory: &Path,
+    env: &[(&str, &str)],
+) -> Vec<Starter> {
+    let client = client();
+    let mut starters = match topology {
+        Topology::All => vec![Starter::spawn_with(directory, &case.url, false, env)],
+        Topology::Split => {
+            let mut identity = Starter::identity(directory, &case.url, &[]);
+            identity.wait_ready(&client).await;
+            let api = Starter::api(
+                directory,
+                &case.restricted_url().await,
+                &identity.public(""),
+                env,
+            );
+            vec![identity, api]
+        }
+    };
+    starters.last_mut().unwrap().wait_ready(&client).await;
+    starters
+}
+
+/// Stops them together: each drain waits out the propagation delay.
+pub fn stop_all(starters: &mut [Starter]) {
+    for starter in starters.iter_mut() {
+        starter.terminate();
+    }
+    for starter in starters.iter_mut() {
+        starter.wait().unwrap();
+    }
+}
 
 pub fn free_ports() -> (u16, u16) {
     let a = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -29,9 +94,31 @@ impl Starter {
     }
 
     /// `env` overrides the test defaults below.
-    pub fn spawn_with(
-        directory: &std::path::Path,
+    pub fn spawn_with(directory: &Path, url: &str, swagger: bool, env: &[(&str, &str)]) -> Self {
+        Self::spawn_target(directory, url, "all", swagger, env)
+    }
+
+    /// Migrates, seeds the admin and signs with `directory`'s key.
+    pub fn identity(directory: &Path, url: &str, env: &[(&str, &str)]) -> Self {
+        let mut all = vec![("INTERNAL_TOKEN", internal_token())];
+        all.extend_from_slice(env);
+        Self::spawn_target(directory, url, "identity", false, &all)
+    }
+
+    /// `url` should be the restricted role's.
+    pub fn api(directory: &Path, url: &str, identity: &str, env: &[(&str, &str)]) -> Self {
+        let mut all = vec![
+            ("INTERNAL_TOKEN", internal_token()),
+            ("IDENTITY_URL", identity),
+        ];
+        all.extend_from_slice(env);
+        Self::spawn_target(directory, url, "api", false, &all)
+    }
+
+    fn spawn_target(
+        directory: &Path,
         url: &str,
+        target: &str,
         swagger: bool,
         env: &[(&str, &str)],
     ) -> Self {
@@ -60,7 +147,7 @@ impl Starter {
             .env("ADMIN_PASSWORD", api::ORIGINAL_PASSWORD)
             .env("CORS_ORIGINS", api::ALLOWED_ORIGIN)
             .envs(env.iter().copied())
-            .args(["--target", "all"])
+            .args(["--target", target])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()

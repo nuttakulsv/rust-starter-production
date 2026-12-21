@@ -43,3 +43,12 @@ Go permissions_test.go	API role denied beyond its grants; users queries work und
 Go platform_test.go TestProductionSettings	auth quota 2, encoded auth path 429 with CORS and Retry-After, docs off	limits::production_settings	-
 Go platform_test.go TestParallelRateLimit	100 simultaneous requests from one IP at limit 40: exactly 40 pass	limits::parallel_rate_limit	-
 Rust task chunk 3	admission full on a real listener: 503 problem with request ID and security headers, health/JWKS exempt, recovery after completion and client disconnect	limits::admission	-
+Go harness_test.go forPublicTargets	sessions, races, wire, security and limits against two api replicas, each with its own identity, restricted role	{sessions,races,wire,security,limits}::cases --topology split	deploy/roles.sql
+Go split_test.go TestSplitJWKSAndIdentityOutage	no JWKS fetch from readiness/registration, one fetch for 100 cold requests, /me on cached keys while identity is down, sign-ins 503 + Retry-After, readiness 503, rotated key: exactly one refetch	split::jwks_cache_and_outage	-
+Go split_test.go TestSplitPrivateAuthentication	missing/wrong INTERNAL_TOKEN 401, open health/JWKS, subject only from the verified user token, api forwards its own caller's token	split::private_authentication	-
+Go split_test.go TestSplitRateLimitOnlyAtAPI	quota charged at api only; identity has no public routes	split::rate_limit_only_at_api	-
+Rust task chunk 4	lost refresh reply: 503, sent once, one rotation committed, retry is a replay	split::lost_refresh_reply	-
+Go privatehttp_test.go	workload token on raw/decoded/cleaned private paths before body and size checks; user credential before the body	identity::private::tests::workload_token_and_user_credential_precede_the_body	-
+Go client_test.go	forwarded headers and body, remote problems render as local ones, unavailable without retries	identity::client::tests::requests_replies_and_failures	-
+Go cache_test.go	single flight with a cancelled first waiter, unknown-kid throttle, freshness, outage stale use, hard expiry, recovery	token::cache::tests::single_flight_staleness_unknown_kids_and_outage	-
+Go cache_test.go TestRemoteCacheRejectsUntrustedSets	missing kid/alg/use, private material, thumbprint mismatch, more than 64 keys	token::cache::tests::untrusted_sets	-

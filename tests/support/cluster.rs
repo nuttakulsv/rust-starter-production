@@ -1,6 +1,7 @@
 use localpg::Postgres;
 use rust_starter_production::postgres::{self, DatabaseConfig};
 use sqlx::PgPool;
+use std::sync::OnceLock;
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -24,6 +25,42 @@ pub async fn pool(url: &str) -> PgPool {
     })
     .await
     .expect("authenticated PostgreSQL connection")
+}
+
+impl Case {
+    /// Applies deploy/roles.sql to this database (after a migration) and
+    /// returns its URL for `starter_api`. Roles are cluster-wide, grants per
+    /// database; one password per run keeps every earlier URL valid.
+    pub async fn restricted_url(&self) -> String {
+        static PASSWORD: OnceLock<String> = OnceLock::new();
+        // Hex only, safe to inline: ALTER ROLE takes no bind parameters.
+        let password = PASSWORD.get_or_init(|| Uuid::new_v4().simple().to_string());
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'starter_api')",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        let roles: String = include_str!("../../deploy/roles.sql")
+            .lines()
+            .filter(|line| !(exists && line.starts_with("CREATE ROLE")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(roles))
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "ALTER ROLE starter_api PASSWORD '{password}'"
+        )))
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        let mut url = reqwest::Url::parse(&self.url).unwrap();
+        url.set_username("starter_api").unwrap();
+        url.set_password(Some(password)).unwrap();
+        url.into()
+    }
 }
 
 impl Cluster {

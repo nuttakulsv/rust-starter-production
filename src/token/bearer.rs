@@ -1,5 +1,5 @@
 //! Bearer authentication before routing, as in Go's internal/token/bearer.go.
-use super::{Claims, Verifier, VerifyError};
+use super::{Claims, Keys, VerifyError};
 use crate::httpx::problem::Problem;
 use axum::{
     extract::{FromRequestParts, Request, State},
@@ -9,11 +9,11 @@ use axum::{
 };
 use percent_encoding::percent_decode_str;
 use sqlx::PgPool;
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 #[derive(Clone)]
 pub struct Bearer {
-    pub verifier: Arc<Verifier>,
+    pub keys: Keys,
     pub pool: PgPool,
 }
 
@@ -65,18 +65,17 @@ fn credential<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, Respons
 
 /// Verifies a bearer header's signature and claims. The caller must still
 /// compare the version with the user's current one.
-pub fn verify_header(
+pub async fn verify_header(
     headers: &HeaderMap,
     name: &str,
-    verifier: &Verifier,
+    keys: &Keys,
 ) -> Result<Claims, Response> {
     let raw = credential(headers, name)?;
-    verifier
-        .verify(raw, chrono::Utc::now())
-        .map_err(|error| match error {
-            VerifyError::Expired => reject("AUTH_TOKEN_EXPIRED", "Access token expired"),
-            VerifyError::Invalid => invalid(),
-        })
+    keys.verify(raw).await.map_err(|error| match error {
+        VerifyError::Expired => reject("AUTH_TOKEN_EXPIRED", "Access token expired"),
+        VerifyError::Invalid => invalid(),
+        VerifyError::Unavailable => super::unavailable(),
+    })
 }
 
 pub async fn authenticate(
@@ -87,7 +86,7 @@ pub async fn authenticate(
     if public_path(&percent_decode_str(request.uri().path()).decode_utf8_lossy()) {
         return next.run(request).await;
     }
-    let claims = match verify_header(request.headers(), "authorization", &bearer.verifier) {
+    let claims = match verify_header(request.headers(), "authorization", &bearer.keys).await {
         Ok(claims) => claims,
         Err(response) => return response,
     };
@@ -135,8 +134,9 @@ impl<S: Send + Sync> FromRequestParts<S> for Claims {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::httpx::router::finish;
+    use crate::{httpx::router::finish, token::Verifier};
     use axum::{Router, body::Body, http::Request, middleware, routing::get};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
     async fn send(router: &Router, path: &str, authorization: &[&str]) -> Response {
@@ -153,7 +153,7 @@ mod tests {
 
     #[tokio::test]
     async fn headers_public_paths_and_roles() {
-        let verifier = Arc::new(Verifier::new([]));
+        let keys = Keys::Local(Arc::new(Verifier::new([])));
         // Lazy: a request that reached the version query would fail with 500.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://localhost:1/none")
@@ -166,7 +166,7 @@ mod tests {
                     get(|| async { "ok" }).route_layer(middleware::from_fn(require_admin)),
                 )
                 .layer(middleware::from_fn_with_state(
-                    Bearer { verifier, pool },
+                    Bearer { keys, pool },
                     authenticate,
                 )),
         );

@@ -1,4 +1,5 @@
-//! Key-file generation shared by the development launcher and test fixtures.
+//! Local secrets shared by the development launcher and test fixtures.
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{
     SigningKey,
     pkcs8::{EncodePrivateKey, spki::der::pem::LineEnding},
@@ -30,4 +31,12 @@ pub fn ensure_key(path: &Path) -> io::Result<()> {
     let mut file = options.open(path)?;
     file.write_all(pem.as_bytes())?;
     file.sync_all()
+}
+
+/// A fresh `INTERNAL_TOKEN` (32 random bytes, 43 characters) for a local
+/// split deployment.
+pub fn internal_token() -> io::Result<String> {
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).map_err(|_| io::Error::other("OS random source failed"))?;
+    Ok(URL_SAFE_NO_PAD.encode(random))
 }
