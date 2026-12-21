@@ -1,0 +1,39 @@
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Rounds per scenario
+        default: '3'
+      overload:
+        description: Overload run at this multiple of the measured /v1/users/me rate (0 skips it)
+        default: '2'
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-bench-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Cache the embedded PostgreSQL binaries
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/rust-starter-production/postgres
+          key: embedded-postgres-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/pg17.sha256') }}
+      - run: sh bench/run.sh -rounds "${{ inputs.rounds }}" -overload "${{ inputs.overload }}"
+      - run: cat .data/bench/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bench-report
+          path: .data/bench/report.md

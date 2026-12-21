@@ -183,26 +183,26 @@ async fn admission(at: &Fixture<'_>) {
         expect(&raw.finish(&BODY.as_bytes()[10..]).await, 204, "");
     }
     held.clear();
-    // Recovered when a fresh set of MAX is admitted together again.
+    // The disconnected clients' permits come back...
+    let metrics = starters.last().unwrap().management("/actuator/prometheus");
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let mut held = Vec::new();
-        for _ in 0..MAX {
-            held.push(hold(&base).await);
-        }
-        expect(&until_full(&api).await, 503, "SERVICE_UNAVAILABLE");
-        let mut statuses = Vec::new();
-        for raw in held {
-            statuses.push(raw.finish(&BODY.as_bytes()[10..]).await.status);
-        }
-        if statuses.iter().all(|s| *s == 204) {
-            break;
-        }
+    while !String::from_utf8_lossy(&send(api.client.get(&metrics)).await.body)
+        .contains("\nhttp_admission_in_flight 0\n")
+    {
         assert!(
             Instant::now() < deadline,
-            "permits of disconnected clients were not returned: {statuses:?}"
+            "permits of disconnected clients were not returned"
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // ...so a fresh set of MAX is admitted together again.
+    let mut held = Vec::new();
+    for _ in 0..MAX {
+        held.push(hold(&base).await);
+    }
+    expect(&until_full(&api).await, 503, "SERVICE_UNAVAILABLE");
+    for raw in held {
+        expect(&raw.finish(&BODY.as_bytes()[10..]).await, 204, "");
     }
     expect(&probe(&api).await, 401, "AUTH_TOKEN_MISSING");
     stop_all(&mut starters);

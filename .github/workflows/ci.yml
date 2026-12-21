@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (Rust ${{ matrix.rust }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ['1.94', stable] # the rust-version floor and the newest release
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal && rustup default ${{ matrix.rust }}
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-test-${{ matrix.rust }}-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Cache the embedded PostgreSQL binaries
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/rust-starter-production/postgres # tools/bootstrap-pg.sh fills it
+          key: embedded-postgres-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/pg17.sha256') }}
+      - run: cargo test --locked --workspace
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-lint-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Licenses, advisories and duplicate crates (deny.toml)
+        uses: EmbarkStudios/cargo-deny-action@v2.1.5
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: test
+    env:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      MANAGEMENT_TRACING_SAMPLING_PROBABILITY: '1.0' # the smoke test makes only a few requests
+      INTERNAL_TOKEN: ci-only-internal-token-0123456789abcdef
+    steps:
+      - uses: actions/checkout@v7
+      - run: make key
+      - name: Monolith
+        run: |
+          docker compose --profile monolith --profile observability up --build --detach
+          sh scripts/smoke.sh http://localhost:8080 http://localhost:9090
+          for i in $(seq 1 30); do curl -fs http://localhost:16686/api/v3/services | grep -q rust-starter-production && break; [ "$i" = 30 ] && exit 1; sleep 2; done
+          docker compose --profile monolith --profile observability down --volumes
+      - name: Split
+        run: |
+          docker compose --profile split --profile observability up --build --detach
+          sh scripts/smoke.sh http://localhost:8080 http://localhost:9090
+          if docker compose port identity 8090 2>/dev/null; then echo "identity must not publish a port"; exit 1; fi
+          for i in $(seq 1 30); do curl -fs http://localhost:16686/api/v3/services | grep -q rust-starter-identity && break; [ "$i" = 30 ] && exit 1; sleep 2; done
+      - name: Logs on failure
+        if: failure()
+        run: docker compose --profile monolith --profile split --profile observability logs

@@ -1,0 +1,7 @@
+.git
+.github
+.cargo-home
+.data
+target
+*.md
+bench

@@ -1,0 +1,23 @@
+# cargo deny check: run by CI and `make deny`.
+
+[advisories]
+# Every RustSec vulnerability and unmaintained notice fails; so does a yanked version.
+yanked = "deny"
+
+[licenses]
+# Exactly what the locked graph needs (cargo metadata); add one only after reading it.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0", # webpki-roots: Mozilla's root certificates
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+# The workspace crates are publish = false.
+private = { ignore = true }
+
+[bans]
+# Two majors of one crate cost build time and binary size, but are not a defect.
+multiple-versions = "warn"

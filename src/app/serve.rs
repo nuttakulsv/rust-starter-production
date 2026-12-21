@@ -181,6 +181,14 @@ fn start_connection(
     Ok(())
 }
 
+/// A failed accept (out of file descriptors, a peer that reset during the
+/// handshake) must not stop the server: log it and pause briefly, as Go's
+/// net/http does, so a descriptor shortage does not spin the loop.
+async fn accept_failed(error: io::Error) {
+    tracing::warn!(error = %error, "accept failed; retrying");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
 pub async fn serve(
     public: TcpListener,
     management: TcpListener,
@@ -191,33 +199,35 @@ pub async fn serve(
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
     let (stop, receiver) = watch::channel(false);
-    let public_slots = Arc::new(Semaphore::new(256));
+    // Connections, not requests: idle keep-alive clients hold a slot too, so
+    // this is generous (Tomcat's default); MAX_IN_FLIGHT bounds the work.
+    let public_slots = Arc::new(Semaphore::new(8192));
     let management_slots = Arc::new(Semaphore::new(32));
     let mut connections = JoinSet::new();
     let mut shutdown = std::pin::pin!(shutdown);
     let mut propagation_timer = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
     let mut draining = false;
-    let result = loop {
+    loop {
         tokio::select! {
             _ = &mut shutdown, if !draining => {
                 health.drain();
                 draining = true;
                 propagation_timer.as_mut().reset(Instant::now() + propagation);
             }
-            _ = &mut propagation_timer, if draining => break Ok(()),
+            _ = &mut propagation_timer, if draining => break,
             Some(_) = connections.join_next(), if !connections.is_empty() => (),
             accepted = management.accept(), if management_slots.available_permits() > 0 => {
                 if let Err(error) = start_connection(accepted, &admin, &management_slots, &mut connections, &receiver) {
-                    break Err(error);
+                    accept_failed(error).await;
                 }
             }
             accepted = public.accept(), if public_slots.available_permits() > 0 => {
                 if let Err(error) = start_connection(accepted, &main, &public_slots, &mut connections, &receiver) {
-                    break Err(error);
+                    accept_failed(error).await;
                 }
             }
         }
-    };
+    }
     health.drain();
     drop(public);
     drop(management);
@@ -235,5 +245,5 @@ pub async fn serve(
             "graceful drain deadline exceeded",
         ));
     }
-    result
+    Ok(())
 }
