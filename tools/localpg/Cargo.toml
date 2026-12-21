@@ -1,0 +1,12 @@
+[package]
+name = "localpg"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+description = "Embedded PostgreSQL for development and tests only; never a dependency of the starter binary."
+
+[dependencies]
+fs4 = { version = "1.1.1", default-features = false, features = ["sync"] }
+getrandom = "0.4.4"
+tempfile = "3.27.0"
