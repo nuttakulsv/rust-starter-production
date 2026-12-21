@@ -25,6 +25,7 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
 
 // Hyper owns header timing. Socket-level deadlines bound a stalled reader or
 // writer even after the application has already produced its response.
@@ -181,12 +182,21 @@ fn start_connection(
     Ok(())
 }
 
-/// A failed accept (out of file descriptors, a peer that reset during the
-/// handshake) must not stop the server: log it and pause briefly, as Go's
-/// net/http does, so a descriptor shortage does not spin the loop.
-async fn accept_failed(error: io::Error) {
-    tracing::warn!(error = %error, "accept failed; retrying");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+/// What a failed accept means for its listener. An error about one connection
+/// (a peer that reset during the handshake) is skipped at once. Running out of
+/// descriptors or memory pauses only that listener briefly, as Go's net/http
+/// backs off, without holding up the other listener, drain or shutdown.
+fn accept_failed(error: io::Error, pause: &mut Pin<&mut Sleep>, paused: &mut bool) {
+    use io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, WouldBlock};
+    if matches!(
+        error.kind(),
+        ConnectionAborted | ConnectionReset | Interrupted | WouldBlock
+    ) {
+        return;
+    }
+    tracing::warn!(error = %error, "accept failed; pausing this listener");
+    pause.as_mut().reset(Instant::now() + ACCEPT_PAUSE);
+    *paused = true;
 }
 
 pub async fn serve(
@@ -207,6 +217,10 @@ pub async fn serve(
     let mut shutdown = std::pin::pin!(shutdown);
     let mut propagation_timer = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
     let mut draining = false;
+    let (mut public_pause, mut public_paused) =
+        (std::pin::pin!(tokio::time::sleep(Duration::ZERO)), false);
+    let (mut management_pause, mut management_paused) =
+        (std::pin::pin!(tokio::time::sleep(Duration::ZERO)), false);
     loop {
         tokio::select! {
             _ = &mut shutdown, if !draining => {
@@ -216,14 +230,16 @@ pub async fn serve(
             }
             _ = &mut propagation_timer, if draining => break,
             Some(_) = connections.join_next(), if !connections.is_empty() => (),
-            accepted = management.accept(), if management_slots.available_permits() > 0 => {
+            _ = &mut management_pause, if management_paused => management_paused = false,
+            _ = &mut public_pause, if public_paused => public_paused = false,
+            accepted = management.accept(), if !management_paused && management_slots.available_permits() > 0 => {
                 if let Err(error) = start_connection(accepted, &admin, &management_slots, &mut connections, &receiver) {
-                    accept_failed(error).await;
+                    accept_failed(error, &mut management_pause, &mut management_paused);
                 }
             }
-            accepted = public.accept(), if public_slots.available_permits() > 0 => {
+            accepted = public.accept(), if !public_paused && public_slots.available_permits() > 0 => {
                 if let Err(error) = start_connection(accepted, &main, &public_slots, &mut connections, &receiver) {
-                    accept_failed(error).await;
+                    accept_failed(error, &mut public_pause, &mut public_paused);
                 }
             }
         }
@@ -246,4 +262,26 @@ pub async fn serve(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn accept_errors_skip_the_connection_or_pause_the_listener() {
+        let mut pause = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+        let mut paused = false;
+        for kind in [
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+        ] {
+            accept_failed(kind.into(), &mut pause, &mut paused);
+            assert!(!paused, "{kind:?} is about one connection");
+        }
+        // EMFILE: out of file descriptors.
+        accept_failed(io::Error::from_raw_os_error(24), &mut pause, &mut paused);
+        assert!(paused);
+        assert!(pause.deadline() > Instant::now());
+    }
 }
