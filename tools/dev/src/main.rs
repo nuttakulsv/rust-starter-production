@@ -15,7 +15,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let split = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => false,
         [flag] if flag == "--split" || flag == "-split" => true,
-        _ => return Err("usage: cargo run --bin dev [-- --split]".into()),
+        [flag, dir] if flag == "--db-only" || flag == "-db-only" => return db_only(Path::new(dir)),
+        _ => return Err("usage: cargo run --bin dev [-- --split | --db-only DIR]".into()),
     };
     let root = Path::new(".data");
     let mut builder = std::fs::DirBuilder::new();
@@ -55,6 +56,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     result?;
     stop?;
     Ok(())
+}
+
+/// Only PostgreSQL, with its data in `dir`: prints its URL and waits for INT or
+/// TERM (bench/run.sh), as Go's `cmd/dev -db-only`.
+fn db_only(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = app::runtime()?;
+    let mut server = localpg::Postgres::start(dir)?;
+    println!("{}", server.url("postgres"));
+    runtime.block_on(app::shutdown_signal());
+    Ok(server.stop()?)
 }
 
 /// identity on 8090 (management 8091) and api on 8080 (8081) against the same

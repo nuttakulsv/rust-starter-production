@@ -1,0 +1,143 @@
+# make key && docker compose --profile monolith up --build      one process on :8080
+# make key && docker compose --profile split up --build         api on :8080, identity on a private network
+#   (split needs INTERNAL_TOKEN in the environment or .env; `make up-split` makes one up)
+# Add --profile observability for Prometheus on :9090 and Jaeger on :16686, and set
+# OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 to send traces there.
+name: rust-starter
+
+x-app: &app
+  build: .
+  image: rust-starter-production
+  restart: unless-stopped
+  volumes:
+    - type: bind
+      source: ./.data/jwt.pem # `make key` creates it
+      target: /etc/starter/jwt.pem
+      read_only: true
+      bind:
+        create_host_path: false
+  healthcheck:
+    test: ['CMD', '/starter', '--healthcheck']
+    interval: 10s
+    timeout: 3s
+    start_period: 30s
+    start_interval: 1s
+
+x-env: &env
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  CORS_ORIGINS: ${CORS_ORIGINS:-}
+  SWAGGER_ENABLED: ${SWAGGER_ENABLED:-true}
+  ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  MANAGEMENT_TRACING_SAMPLING_PROBABILITY: ${MANAGEMENT_TRACING_SAMPLING_PROBABILITY:-0.1}
+  DATABASE_URL: postgres://db:5432/starter
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: starter
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-starter}
+      POSTGRES_DB: starter
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [private]
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U starter -d starter']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  app:
+    <<: *app
+    profiles: [monolith]
+    environment:
+      <<: *env
+      TARGET: all
+      DATABASE_USERNAME: starter
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:-starter}
+      JWT_PRIVATE_KEY_FILE: /etc/starter/jwt.pem
+    ports: ['8080:8080']
+    networks: [public, private]
+    depends_on:
+      db: { condition: service_healthy }
+
+  # Owns passwords, refresh tokens, the signing key and migrations. No published port.
+  identity:
+    <<: *app
+    profiles: [split]
+    environment:
+      <<: *env
+      TARGET: identity
+      PORT: 8090
+      OTEL_SERVICE_NAME: rust-starter-identity
+      DATABASE_USERNAME: starter
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:-starter}
+      JWT_PRIVATE_KEY_FILE: /etc/starter/jwt.pem
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-}
+    networks: [private]
+    depends_on:
+      db: { condition: service_healthy }
+
+  # Creates the restricted starter_api role (deploy/roles.sql) once identity has migrated.
+  db-roles:
+    image: postgres:17-alpine
+    profiles: [split]
+    environment:
+      PGHOST: db
+      PGUSER: starter
+      PGPASSWORD: ${POSTGRES_PASSWORD:-starter}
+      PGDATABASE: starter
+      STARTER_API_PASSWORD: ${STARTER_API_PASSWORD:-starter_api}
+    volumes:
+      - ./deploy/roles.sql:/roles.sql:ro
+    entrypoint: ['sh', '-ec']
+    command:
+      - |
+        psql -tAc "SELECT 1 FROM pg_roles WHERE rolname = 'starter_api'" | grep -q 1 || psql -v ON_ERROR_STOP=1 -f /roles.sql
+        echo "ALTER ROLE starter_api PASSWORD :'pw';" | psql -v ON_ERROR_STOP=1 -v pw="$$STARTER_API_PASSWORD"
+    networks: [private]
+    depends_on:
+      identity: { condition: service_healthy }
+
+  api:
+    <<: *app
+    profiles: [split]
+    volumes: [] # api verifies tokens with identity's public keys and never sees the private key
+    environment:
+      <<: *env
+      TARGET: api
+      OTEL_SERVICE_NAME: rust-starter-api
+      DATABASE_USERNAME: starter_api
+      DATABASE_PASSWORD: ${STARTER_API_PASSWORD:-starter_api}
+      IDENTITY_URL: http://identity:8090
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-}
+    ports: ['8080:8080']
+    networks: [public, private]
+    depends_on:
+      db-roles: { condition: service_completed_successfully }
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    profiles: [observability]
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ['127.0.0.1:9090:9090'] # no authentication: keep it off the network
+    networks: [public, private]
+
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    profiles: [observability]
+    environment:
+      JAEGER_LISTEN_HOST: 0.0.0.0
+    ports: ['127.0.0.1:16686:16686']
+    networks: [public, private]
+
+networks:
+  public: {}
+  private:
+    internal: true # no route to the internet and no published ports
+
+volumes:
+  pgdata:
