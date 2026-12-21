@@ -1,0 +1,11 @@
+[package]
+name = "dev"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[dependencies]
+localpg = { version = "0.1.0", path = "../localpg" }
+rust-starter-production = { version = "0.1.0", path = "../.." }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal"] }
