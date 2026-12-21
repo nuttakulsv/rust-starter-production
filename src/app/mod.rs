@@ -5,27 +5,24 @@ pub mod serve;
 
 use crate::{
     httpx::{
-        self, admission,
+        self,
+        admission::{self, Admission},
         body::{self, BodyLimit},
         cors::{self, Cors},
         limiter::{self, Limiter},
     },
     identity::{self, client::Remote},
+    observe::{self, Metrics, Observe},
     postgres,
     token::{self, Keys, bearer::Bearer, cache::RemoteKeys},
     users,
 };
 use axum::{Router, middleware, routing::get};
-use config::{AppEnv, Config, Target, TrustProxy};
+use config::{Config, Target, TrustProxy};
 use health::Health;
 use sqlx::PgPool;
-use std::{
-    future::Future,
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
-use tokio::{net::TcpListener, sync::Semaphore};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{net::TcpListener, task::JoinHandle};
 
 pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
@@ -35,11 +32,8 @@ pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
 }
 
 pub fn init_logging(config: &Config) {
-    let _ = tracing_subscriber::fmt()
-        .json()
-        .with_writer(std::io::stderr)
-        .with_max_level(config.log_level)
-        .try_init();
+    use tracing_subscriber::util::SubscriberInitExt;
+    let _ = observe::logger(config.log_level, config.http_log_level, std::io::stderr).try_init();
     // Panic payloads can include credentials.
     std::panic::set_hook(Box::new(|_| tracing::error!("Unhandled panic")));
 }
@@ -51,7 +45,11 @@ pub struct Auth {
     pub bearer: Bearer,
 }
 
-async fn local_identity(config: &Config, pool: PgPool) -> Result<Auth, RunError> {
+async fn local_identity(
+    config: &Config,
+    pool: PgPool,
+    metrics: &Metrics,
+) -> Result<Auth, RunError> {
     let key = token::load_private_key(&config.jwt_private_key_file).map_err(RunError::Identity)?;
     let issuer = token::Issuer::new(key, config.access_token_ttl);
     let mut keys = vec![issuer.verifying_key()];
@@ -65,7 +63,7 @@ async fn local_identity(config: &Config, pool: PgPool) -> Result<Auth, RunError>
         issuer,
         config.refresh_token_ttl,
         config.hash_concurrency as usize,
-        identity::Metrics::default(),
+        metrics.identity_hooks(),
     )
     .await
     .map_err(|_| RunError::Identity("password hashing failed"))?;
@@ -73,8 +71,10 @@ async fn local_identity(config: &Config, pool: PgPool) -> Result<Auth, RunError>
         .seed_admin(&config.admin_email, &config.admin_password)
         .await
         .map_err(|_| RunError::Identity("admin seed failed"))?;
+    let service = Arc::new(service);
+    metrics.hash_gate(&service);
     Ok(Auth {
-        sessions: identity::Sessions::Local(Arc::new(service)),
+        sessions: identity::Sessions::Local(service),
         bearer: Bearer {
             keys: Keys::Local(Arc::new(token::Verifier::new(keys))),
             pool,
@@ -107,7 +107,14 @@ fn remote_identity(config: &Config, pool: PgPool) -> Result<(Auth, Arc<Remote>),
     Ok((auth, remote))
 }
 
-pub fn routers(config: &Config, health: Health, auth: Option<Auth>) -> (Router, Router) {
+/// The public and management routers, and the rate limiter's sweeper for
+/// the caller to stop at shutdown.
+pub fn routers(
+    config: &Config,
+    health: Health,
+    auth: Option<Auth>,
+    observe: &Arc<Observe>,
+) -> (Router, Router, Option<JoinHandle<()>>) {
     let mut public = Router::new()
         .route("/health/live", get(health::live))
         .route("/health/ready", get(health::ready))
@@ -135,8 +142,9 @@ pub fn routers(config: &Config, health: Health, auth: Option<Auth>) -> (Router, 
         }
     }
     // Inner to outer, as Go's run.go: bearer, rate limit, body limit, CORS
-    // (identity: the workload token instead), admission; the edge in
-    // `finish` wraps them all.
+    // (identity: the workload token instead), logs/traces/metrics,
+    // admission; the edge in `finish` wraps them all.
+    let mut sweeper = None;
     if config.target != Target::Identity {
         let trusted = if config.trust_proxy == TrustProxy::Native {
             config.trusted_proxies.clone()
@@ -148,7 +156,8 @@ pub fn routers(config: &Config, health: Health, auth: Option<Auth>) -> (Router, 
             config.auth_rate_limit_max,
             trusted,
         ));
-        limiter.spawn_sweeper();
+        observe.metrics.limiter(&limiter);
+        sweeper = Some(limiter.spawn_sweeper());
         public = public.layer(middleware::from_fn_with_state(limiter, limiter::limit));
     }
     public = public.layer(middleware::from_fn_with_state(
@@ -167,19 +176,32 @@ pub fn routers(config: &Config, health: Health, auth: Option<Auth>) -> (Router, 
             cors::cors,
         ));
     }
-    // Outermost business layer: past MAX_IN_FLIGHT a request is refused before
-    // request logging and tracing (to be added inside it) cost anything.
     public = public.layer(middleware::from_fn_with_state(
-        Arc::new(Semaphore::new(config.max_in_flight as usize)),
-        admission::admit,
+        observe.clone(),
+        observe::instrument,
     ));
+    // Outermost business layer: past MAX_IN_FLIGHT a request is refused before
+    // request logging and tracing cost anything; it has its own counter.
+    let admission = Arc::new(Admission::new(config.max_in_flight as usize));
+    observe.metrics.admission(&admission);
+    public = public.layer(middleware::from_fn_with_state(admission, admission::admit));
     let management = Router::new()
         .route("/actuator/health", get(health::ready))
         .route("/actuator/health/liveness", get(health::live))
-        .route("/actuator/health/readiness", get(health::ready));
+        .route("/actuator/health/readiness", get(health::ready))
+        .route(
+            "/actuator/prometheus",
+            get(observe::metrics::scrape).with_state(observe.clone()),
+        )
+        .with_state(health)
+        .layer(middleware::from_fn_with_state(
+            observe.clone(),
+            observe::instrument,
+        ));
     (
         httpx::router::finish(public),
-        httpx::router::finish(management.with_state(health)),
+        httpx::router::finish(management),
+        sweeper,
     )
 }
 
@@ -209,14 +231,43 @@ pub enum RunError {
     Schema,
     #[error("identity startup failed: {0}")]
     Identity(&'static str),
+    #[error("could not initialize the OTLP HTTP trace exporter")]
+    Tracing,
     #[error("listener failed: {0}")]
     Listener(#[from] std::io::Error),
 }
 
+/// Serves until `shutdown`, then: readiness fails, the propagation delay
+/// passes, in-flight requests drain (at most 30 s), background work stops,
+/// the pool closes and traces flush.
 pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(), RunError> {
+    let target = config.target.name();
+    let provider = if config.tracing_disabled {
+        None
+    } else {
+        Some(observe::traces::provider(&config, target).map_err(|_| RunError::Tracing)?)
+    };
+    let observe = Arc::new(Observe {
+        metrics: Metrics::default(),
+        tracer: provider.as_ref().map(observe::traces::tracer),
+        target,
+    });
+    let result = serve_target(config, &observe, shutdown).await;
+    if let Some(provider) = provider {
+        observe::traces::shutdown(provider).await;
+    }
+    result
+}
+
+async fn serve_target(
+    config: Config,
+    observe: &Arc<Observe>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), RunError> {
     let pool = postgres::open(&config.database)
         .await
         .map_err(RunError::Database)?;
+    observe.metrics.pool(&pool);
     if config.target == Target::Api {
         postgres::migrate::check_api_schema(&pool)
             .await
@@ -230,18 +281,20 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
         health.identity = Some(remote);
         auth
     } else {
-        local_identity(&config, pool.clone()).await?
+        local_identity(&config, pool.clone(), &observe.metrics).await?
+    };
+    let remote_keys = match &auth.bearer.keys {
+        Keys::Remote(cache) => Some(cache.clone()),
+        Keys::Local(_) => None,
     };
     let public = TcpListener::bind(SocketAddr::new(config.bind_address, config.port)).await?;
-    let management_address = if config.app_env == AppEnv::Dev {
-        IpAddr::from([127, 0, 0, 1])
-    } else {
-        IpAddr::from([0, 0, 0, 0])
-    };
-    let management =
-        TcpListener::bind(SocketAddr::new(management_address, config.management_port)).await?;
-    tracing::info!(public = %public.local_addr()?, management = %management.local_addr()?, target = ?config.target, "Listening");
-    let (main, admin) = routers(&config, health.clone(), Some(auth));
+    let management = TcpListener::bind(SocketAddr::new(
+        config.management_bind_address,
+        config.management_port,
+    ))
+    .await?;
+    tracing::info!(public = %public.local_addr()?, management = %management.local_addr()?, target = config.target.name(), "Listening");
+    let (main, admin, sweeper) = routers(&config, health.clone(), Some(auth), observe);
     let result = serve::serve(
         public,
         management,
@@ -252,6 +305,14 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
         shutdown,
     )
     .await;
+    // Nothing is left to use them: no request runs past the drain.
+    if let Some(sweeper) = sweeper {
+        sweeper.abort();
+        let _ = sweeper.await;
+    }
+    if let Some(keys) = remote_keys {
+        keys.stop().await;
+    }
     let _ = tokio::time::timeout(Duration::from_secs(2), pool.close()).await;
     result.map_err(Into::into)
 }
@@ -297,7 +358,14 @@ mod tests {
             .connect_lazy_with(config.database.connect_options().unwrap());
         let health = Health::new(pool.clone());
         health.drain();
-        let (public, management) = routers(&config, health.clone(), None);
+        let observe = || {
+            Arc::new(Observe {
+                metrics: Metrics::default(),
+                tracer: None,
+                target: "all",
+            })
+        };
+        let (public, management, _) = routers(&config, health.clone(), None, &observe());
         for (router, path, expected) in [
             (&public, "/health/live", 200),
             (&public, "/health/ready", 503),
@@ -339,7 +407,7 @@ mod tests {
                 .contains("GET")
         );
         config.swagger_enabled = false;
-        let (public, _) = routers(&config, health, None);
+        let (public, _, _) = routers(&config, health, None, &observe());
         let response = public
             .oneshot(Request::get("/docs").body(Body::empty()).unwrap())
             .await

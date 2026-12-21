@@ -2,15 +2,15 @@ use super::{
     problem::Problem,
     request_id::{RequestId, request_id},
 };
+use crate::observe::Pending;
 use axum::{
     Router,
-    body::Body,
+    body::{Body, HttpBody},
     extract::{DefaultBodyLimit, Request},
     http::{HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
-use opentelemetry::Context;
 use tower::ServiceBuilder;
 use tower_http::catch_panic::CatchPanicLayer;
 
@@ -34,11 +34,18 @@ pub fn finish(router: Router) -> Router {
 }
 
 async fn edge(mut request: Request, next: Next) -> Response {
-    let id = request_id(request.headers(), request.extensions().get::<Context>());
+    let fallback = request_id(request.headers());
     let path = request.uri().path().to_owned();
     let head = request.method() == Method::HEAD;
-    request.extensions_mut().insert(id.clone());
+    let pending = Pending::default();
+    request.extensions_mut().insert(fallback.clone());
+    request.extensions_mut().insert(pending.clone());
     let mut response = next.run(request).await;
+    // A traced request may be known by its trace id instead.
+    let record = pending.take();
+    let id = record
+        .as_ref()
+        .map_or(fallback, |record| RequestId(record.request_id.clone()));
     let status = response.status();
     let problem = response.extensions_mut().remove::<Problem>().or_else(|| {
         // Map framework rejections (including Path/Query and the default 405)
@@ -81,6 +88,10 @@ async fn edge(mut request: Request, next: Next) -> Response {
     headers.remove("x-powered-by");
     if head {
         *response.body_mut() = Body::empty();
+    }
+    if let Some(record) = record {
+        let bytes = response.body().size_hint().exact().unwrap_or(0);
+        record.finish(response.status(), bytes);
     }
     response
 }

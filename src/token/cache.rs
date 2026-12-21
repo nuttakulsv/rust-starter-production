@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinHandle};
 
 const FRESH: Duration = Duration::from_secs(5 * 60);
 const MAX_AGE: Duration = Duration::from_secs(15 * 60);
@@ -32,6 +32,8 @@ struct State {
     last_failure: Option<Instant>,
     /// Closed when the fetch in progress has published its outcome.
     flight: Option<watch::Receiver<()>>,
+    /// The latest fetch, for shutdown.
+    task: Option<JoinHandle<()>>,
 }
 
 fn since(now: Instant, then: Instant) -> Duration {
@@ -147,7 +149,7 @@ impl RemoteKeys {
                     // while others still wait for the result.
                     let cache = self.clone();
                     let kid = kid.map(str::to_owned);
-                    tokio::spawn(async move {
+                    state.task = Some(tokio::spawn(async move {
                         let started = Instant::now();
                         let fetched = cache.fetch().await;
                         let finished = now + started.elapsed();
@@ -170,13 +172,22 @@ impl RemoteKeys {
                         state.flight = None;
                         // Dropping `done` wakes every waiter.
                         drop(done);
-                    });
+                    }));
                     flight
                 }
             }
         };
         let _ = flight.changed().await;
         self.state.lock().expect("jwks cache").usable(now)
+    }
+
+    /// Ends a fetch still in flight; at shutdown nothing waits for it.
+    pub async fn stop(&self) {
+        let task = self.state.lock().expect("jwks cache").task.take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
     }
 
     async fn fetch(&self) -> Option<Verifier> {

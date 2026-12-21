@@ -27,7 +27,7 @@ Go body_test.go	declared and streamed N-1/N/N+1, 413 detail	httpx::body::tests::
 Go cors_test.go	exact and wildcard origins, any port, same origin, preflight, disallowed method, Vary, empty config	httpx::cors::tests::origins_and_preflight, httpx::cors::tests::globs	-
 Go ratelimit_test.go	auth quota with password change, decoded paths, Retry-After	httpx::limiter::tests::auth_quota_decodes_paths_and_includes_password_change	-
 Go ratelimit_test.go	trusted X-Forwarded-For hops, minute window	httpx::limiter::tests::window_and_trusted_hops	-
-Go ratelimit_test.go	IPv6 per /64, full shard uses overflow, established keys keep budget, rollover, sweep	httpx::limiter::tests::ipv6_per_64_and_overflow_instead_of_rejection	-
+Go ratelimit_test.go TestRateLimitKeysIPv6By64AndDegradesWhenFull	IPv6 per /64; full shards count newcomers per /24 or /48, then the shared overflow; rollover, sweep	httpx::limiter::tests::ipv6_per_64_and_coarse_keys_then_overflow_when_full	-
 Go cors_test.go TestParallelRateLimitHTTP	100 parallel hits at limit 40 admit exactly 40	httpx::limiter::tests::parallel_hits_admit_exactly_the_limit	-
 Go admission_test.go	503 + Retry-After at capacity, exemptions, permit back after panic and dropped request	httpx::admission::tests::capacity_exemptions_and_panic_recovery	-
 Go users_test.go	profile, name-only update (mass assignment), name validation, 100 UTF-16 units, 403/401/400	wire::user_profile	-
@@ -52,3 +52,8 @@ Go privatehttp_test.go	workload token on raw/decoded/cleaned private paths befor
 Go client_test.go	forwarded headers and body, remote problems render as local ones, unavailable without retries	identity::client::tests::requests_replies_and_failures	-
 Go cache_test.go	single flight with a cancelled first waiter, unknown-kid throttle, freshness, outage stale use, hard expiry, recovery	token::cache::tests::single_flight_staleness_unknown_kids_and_outage	-
 Go cache_test.go TestRemoteCacheRejectsUntrustedSets	missing kid/alg/use, private material, thumbprint mismatch, more than 64 keys	token::cache::tests::untrusted_sets	-
+Go observe_test.go TestAccessLogAndBoundedRoutes	one access line with request/trace/span ids, route pattern, status, bytes; correlated service log; no secrets, raw ids or query; health silent; unmatched/OTHER labels; panic counted as 500; admission rejects unlogged; LOGGING_LEVEL_HTTP=WARN	observe::tests::access_log_traces_and_bounded_routes	-
+Go observe_test.go TestPrivateRegistriesAndCapacityMetrics	private registries, zero auth counters, admission and rate-limit series	observe::metrics::tests::private_registries_and_pulled_values	-
+Go observability_test.go TestObservabilityMetricsAndManagement	counters move on failed login and replay, route patterns, bounded unmatched label, pool/hash/admission series, prometheus only on management, no ids or credentials in metrics	observability::cases (both topologies)	-
+Go observability_test.go TestObservabilityOTLP	OTLP/HTTP protobuf export reaches a collector; traceparent continued; X-Request-Id is the trace id; split: one sign-in is one trace across api and identity (from access logs); logs carry no passwords or tokens	observability::cases (both topologies)	-
+Go shutdown_test.go TestShutdownCommitsInFlight	readiness fails within the propagation delay, liveness stays up, a write held on a row lock across SIGTERM commits, clean exit	shutdown::cases	-

@@ -95,14 +95,14 @@ impl Starter {
 
     /// `env` overrides the test defaults below.
     pub fn spawn_with(directory: &Path, url: &str, swagger: bool, env: &[(&str, &str)]) -> Self {
-        Self::spawn_target(directory, url, "all", swagger, env)
+        Self::spawn_target(directory, url, "all", swagger, env, Stdio::inherit())
     }
 
     /// Migrates, seeds the admin and signs with `directory`'s key.
     pub fn identity(directory: &Path, url: &str, env: &[(&str, &str)]) -> Self {
         let mut all = vec![("INTERNAL_TOKEN", internal_token())];
         all.extend_from_slice(env);
-        Self::spawn_target(directory, url, "identity", false, &all)
+        Self::spawn_target(directory, url, "identity", false, &all, Stdio::inherit())
     }
 
     /// `url` should be the restricted role's.
@@ -112,15 +112,17 @@ impl Starter {
             ("IDENTITY_URL", identity),
         ];
         all.extend_from_slice(env);
-        Self::spawn_target(directory, url, "api", false, &all)
+        Self::spawn_target(directory, url, "api", false, &all, Stdio::inherit())
     }
 
-    fn spawn_target(
+    /// `env` overrides the test defaults below; `stderr` takes the logs.
+    pub fn spawn_target(
         directory: &Path,
         url: &str,
         target: &str,
         swagger: bool,
         env: &[(&str, &str)],
+        stderr: Stdio,
     ) -> Self {
         let (port, management_port) = free_ports();
         let key = directory.join("key.pem");
@@ -150,6 +152,7 @@ impl Starter {
             .args(["--target", target])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
+            .stderr(stderr)
             .spawn()
             .unwrap();
         Self {

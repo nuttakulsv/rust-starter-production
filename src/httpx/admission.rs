@@ -9,8 +9,36 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use percent_encoding::percent_decode_str;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::sync::Semaphore;
+
+/// One per serving process: MAX_IN_FLIGHT permits and no waiter queue.
+pub struct Admission {
+    permits: Semaphore,
+    capacity: usize,
+    rejected: AtomicU64,
+}
+
+impl Admission {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            permits: Semaphore::new(capacity),
+            capacity,
+            rejected: AtomicU64::new(0),
+        }
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.capacity - self.permits.available_permits()
+    }
+
+    pub fn rejections(&self) -> u64 {
+        self.rejected.load(Ordering::Relaxed)
+    }
+}
 
 /// Operational routes stay available when every permit is held.
 fn exempt(path: &str) -> bool {
@@ -24,14 +52,15 @@ fn exempt(path: &str) -> bool {
 /// The permit lives in this future, so it returns when the handler finishes,
 /// panics or is dropped because the client went away.
 pub async fn admit(
-    State(permits): State<Arc<Semaphore>>,
+    State(admission): State<Arc<Admission>>,
     request: Request,
     next: Next,
 ) -> Response {
     if exempt(&percent_decode_str(request.uri().path()).decode_utf8_lossy()) {
         return next.run(request).await;
     }
-    let Ok(_permit) = permits.try_acquire_owned() else {
+    let Ok(_permit) = admission.permits.try_acquire() else {
+        admission.rejected.fetch_add(1, Ordering::Relaxed);
         return (
             [(header::RETRY_AFTER, "1")],
             Problem::new(
@@ -68,6 +97,7 @@ mod tests {
         let (entered, mut held) = tokio::sync::mpsc::channel(1);
         let release = Arc::new(tokio::sync::Notify::new());
         let wait = release.clone();
+        let admission = Arc::new(Admission::new(1));
         let router = finish(
             Router::new()
                 .route(
@@ -84,10 +114,7 @@ mod tests {
                 .route("/v1/panic", get(boom))
                 .route("/health/live", get(|| async { "ok" }))
                 .route("/.well-known/jwks.json", get(|| async { "ok" }))
-                .layer(middleware::from_fn_with_state(
-                    Arc::new(Semaphore::new(1)),
-                    admit,
-                )),
+                .layer(middleware::from_fn_with_state(admission.clone(), admit)),
         );
         let send = |path: &str| {
             router
@@ -122,7 +149,9 @@ mod tests {
         assert_eq!(first.await.unwrap().unwrap().status(), 204);
         let next = tokio::spawn(send("/v1/held"));
         entered_within(&mut held).await;
+        assert_eq!(admission.in_flight(), 1);
         release.notify_one();
         assert_eq!(next.await.unwrap().unwrap().status(), 204);
+        assert_eq!((admission.in_flight(), admission.rejections()), (0, 2));
     }
 }

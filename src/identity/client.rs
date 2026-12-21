@@ -2,12 +2,14 @@
 //! internal/identity/client.go.
 use super::{ChangePasswordInput, Failure, LoginInput, RegisterInput, TokenPair};
 use crate::{httpx::problem::Problem, token::cache::read_limited};
+use opentelemetry::{Context, propagation::TextMapPropagator};
+use opentelemetry_sdk::propagation::TraceContextPropagator;
 use reqwest::{
     StatusCode,
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue},
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE: usize = 64 << 10;
@@ -118,6 +120,13 @@ impl Remote {
         }
         if !user_authorization.is_empty() {
             request = request.header("x-user-authorization", user_authorization);
+        }
+        // The request's server span, so one sign-in is one trace across both
+        // processes.
+        let mut trace = HashMap::new();
+        TraceContextPropagator::new().inject_context(&Context::current(), &mut trace);
+        for (name, value) in trace {
+            request = request.header(name, value);
         }
         let response = request.send().await.map_err(|_| Failure::Unavailable)?;
         let status = response.status();
