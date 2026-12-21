@@ -68,18 +68,17 @@ impl HttpBody for BoundedBody {
     }
 }
 
+/// Layers applied to `router` before this call also cover its default
+/// fallback; the edge turns that bare 404 into a problem.
 pub fn finish(router: Router, limit: usize) -> Router {
-    router
-        .fallback(|| async { Problem::new(StatusCode::NOT_FOUND, "", "") })
-        .layer(DefaultBodyLimit::disable())
-        .layer(
-            ServiceBuilder::new()
-                .layer(middleware::from_fn_with_state(BodyLimit(limit), edge))
-                .layer(CatchPanicLayer::custom(|_| {
-                    tracing::error!("Unhandled request panic");
-                    Problem::internal().into_response()
-                })),
-        )
+    router.layer(DefaultBodyLimit::disable()).layer(
+        ServiceBuilder::new()
+            .layer(middleware::from_fn_with_state(BodyLimit(limit), edge))
+            .layer(CatchPanicLayer::custom(|_| {
+                tracing::error!("Unhandled request panic");
+                Problem::internal().into_response()
+            })),
+    )
 }
 
 async fn edge(State(limit): State<BodyLimit>, mut request: Request, next: Next) -> Response {

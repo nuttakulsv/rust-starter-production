@@ -1,0 +1,256 @@
+//! Public API helpers mirroring Go's test/e2e/harness_test.go.
+use super::{
+    Starter, client,
+    cluster::{Case, Cluster},
+};
+use ed25519_dalek::SigningKey;
+use reqwest::{Method, header::HeaderMap};
+use rust_starter_production::{identity::TokenPair, token};
+use serde_json::{Value, json};
+use std::{future::Future, time::Duration};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+pub const ORIGINAL_PASSWORD: &str = "correct-horse-battery";
+pub const SEED_ADMIN: &str = "seed-admin@example.com";
+
+pub struct Reply {
+    pub status: u16,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+    pub pair: Option<TokenPair>,
+    pub code: String,
+    pub detail: String,
+}
+
+impl Reply {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("JSON body")
+    }
+}
+
+#[derive(Clone)]
+pub struct Api {
+    bases: Vec<String>,
+    client: reqwest::Client,
+}
+
+impl Api {
+    pub async fn request(
+        &self,
+        replica: usize,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        authorization: &str,
+    ) -> Reply {
+        let base = &self.bases[replica % self.bases.len()];
+        let mut request = self.client.request(method, format!("{base}{path}"));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        if !authorization.is_empty() {
+            request = request.header("authorization", authorization);
+        }
+        let response = request.send().await.expect("HTTP request");
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let body = response.bytes().await.expect("HTTP body").to_vec();
+        let json = headers
+            .get("content-type")
+            .is_some_and(|v| v.to_str().unwrap_or_default().contains("json"));
+        let value: Value = if json && !body.is_empty() {
+            serde_json::from_slice(&body).expect("JSON body")
+        } else {
+            Value::Null
+        };
+        Reply {
+            status,
+            headers,
+            pair: serde_json::from_value(value.clone()).ok(),
+            code: value["errorCode"].as_str().unwrap_or_default().into(),
+            detail: value["detail"].as_str().unwrap_or_default().into(),
+            body,
+        }
+    }
+
+    pub async fn post(&self, replica: usize, path: &str, body: Value, auth: &str) -> Reply {
+        self.request(replica, Method::POST, path, Some(body), auth)
+            .await
+    }
+
+    pub async fn register(&self, email: &str, password: &str) -> TokenPair {
+        let body = json!({"email": email, "password": password, "name": "Somchai"});
+        expect_pair(&self.post(0, "/v1/auth/register", body, "").await, 201)
+    }
+
+    pub async fn login(&self, email: &str, password: &str) -> TokenPair {
+        let body = json!({"email": email, "password": password});
+        expect_pair(&self.post(1, "/v1/auth/login", body, "").await, 200)
+    }
+
+    pub async fn refresh(&self, replica: usize, raw: &str) -> Reply {
+        self.post(
+            replica,
+            "/v1/auth/refresh",
+            json!({"refreshToken": raw}),
+            "",
+        )
+        .await
+    }
+
+    pub async fn logout(&self, replica: usize, raw: &str) -> Reply {
+        self.post(replica, "/v1/auth/logout", json!({"refreshToken": raw}), "")
+            .await
+    }
+
+    pub async fn change_password(&self, pair: &TokenPair, current: &str, next: &str) -> Reply {
+        let body = json!({"currentPassword": current, "newPassword": next});
+        self.post(0, "/v1/users/me/password", body, &bearer(pair))
+            .await
+    }
+
+    /// An empty password-change body reaches validation only with a valid bearer.
+    pub async fn check_bearer(&self, authorization: &str) -> Reply {
+        self.post(1, "/v1/users/me/password", json!({}), authorization)
+            .await
+    }
+
+    pub async fn expect_bearer(&self, authorization: &str, code: &str) {
+        let r = self.check_bearer(authorization).await;
+        if code.is_empty() {
+            expect(&r, 400, "VALIDATION_FAILED");
+        } else {
+            expect(&r, 401, code);
+            assert_eq!(r.headers["www-authenticate"], "Bearer", "bearer challenge");
+        }
+    }
+}
+
+#[track_caller]
+pub fn expect(r: &Reply, status: u16, code: &str) {
+    assert!(
+        r.status == status && r.code == code,
+        "got {} {:?}, want {status} {code:?}: {}",
+        r.status,
+        r.code,
+        String::from_utf8_lossy(&r.body)
+    );
+    if !code.is_empty() {
+        let content_type = r.headers["content-type"].to_str().unwrap();
+        assert!(
+            content_type.starts_with("application/problem+json"),
+            "problem content type"
+        );
+    }
+}
+
+#[track_caller]
+pub fn expect_pair(r: &Reply, status: u16) -> TokenPair {
+    expect(r, status, "");
+    let pair = r.pair.clone().expect("token pair");
+    assert!(
+        pair.token_type == "Bearer"
+            && pair.expires_in == 900
+            && !pair.access_token.is_empty()
+            && !pair.refresh_token.is_empty(),
+        "invalid token pair"
+    );
+    pair
+}
+
+pub fn bearer(pair: &TokenPair) -> String {
+    format!("Bearer {}", pair.access_token)
+}
+
+pub fn unique_email() -> String {
+    format!("{}@example.com", Uuid::new_v4())
+}
+
+/// Starts `n` calls together and returns their replies in order. The caller
+/// runs on the harness's `block_on` thread, not a Tokio worker, so the release
+/// reaches every task through the shared queue; a barrier would let its last
+/// arrival run first while the others wait in its worker's local slot.
+pub async fn at_once<F, Fut>(n: usize, call: F) -> Vec<Reply>
+where
+    F: Fn(usize) -> Fut,
+    Fut: Future<Output = Reply> + Send + 'static,
+{
+    let (go, ready) = tokio::sync::watch::channel(false);
+    let tasks: Vec<_> = (0..n)
+        .map(|i| {
+            let mut ready = ready.clone();
+            let call = call(i);
+            tokio::spawn(async move {
+                let _ = ready.wait_for(|go| *go).await;
+                call.await
+            })
+        })
+        .collect();
+    // Let every task park on the signal first.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    go.send_replace(true);
+    let mut replies = Vec::new();
+    for task in tasks {
+        replies.push(task.await.expect("request task"));
+    }
+    replies
+}
+
+/// Waits without blocking a worker; Tokio timers have millisecond resolution.
+pub async fn spin(duration: Duration) {
+    let until = std::time::Instant::now() + duration;
+    while std::time::Instant::now() < until {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Two `all` replicas with independent pools over one fresh database, so the
+/// same assertions also cover cross-process session races.
+pub struct Replicas {
+    pub api: Api,
+    pub case: Case,
+    directory: TempDir,
+    starters: Vec<Starter>,
+}
+
+impl Replicas {
+    pub async fn start(cluster: &Cluster) -> Self {
+        let case = cluster.case().await;
+        let directory = tempfile::tempdir().unwrap();
+        // Both start, migrate and seed the admin at the same time.
+        let mut starters: Vec<_> = (0..2)
+            .map(|_| Starter::spawn(directory.path(), &case.url, false))
+            .collect();
+        let client = client();
+        for starter in &mut starters {
+            starter.wait_ready(&client).await;
+        }
+        let api = Api {
+            bases: starters.iter().map(|s| s.public("")).collect(),
+            client,
+        };
+        Self {
+            api,
+            case,
+            directory,
+            starters,
+        }
+    }
+
+    /// The replicas' signing key.
+    pub fn key(&self) -> SigningKey {
+        let path = self.directory.path().join("key.pem");
+        token::load_private_key(path.to_str().unwrap()).unwrap()
+    }
+
+    pub async fn stop(mut self, cluster: &Cluster) {
+        for starter in &mut self.starters {
+            starter.terminate();
+        }
+        for starter in &mut self.starters {
+            starter.wait().unwrap();
+        }
+        cluster.drop_case(self.case).await;
+    }
+}

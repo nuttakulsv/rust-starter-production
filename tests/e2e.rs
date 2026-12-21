@@ -1,8 +1,16 @@
+#[path = "cases/durability.rs"]
+mod durability;
 #[path = "cases/postgres.rs"]
 mod postgres;
+#[path = "cases/races.rs"]
+mod races;
+#[path = "cases/sessions.rs"]
+mod sessions;
 mod support;
 #[path = "cases/wire.rs"]
 mod wire;
+
+const GROUPS: [&str; 5] = ["bootstrap", "postgres", "sessions", "durability", "races"];
 
 use std::{io::Write, process::ExitCode, time::Duration};
 
@@ -20,16 +28,10 @@ fn main() -> ExitCode {
     let mut group = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--group" => {
-                group = args.next();
-                assert!(
-                    matches!(group.as_deref(), Some("bootstrap" | "postgres")),
-                    "unknown group"
-                );
-            }
-            "--group=bootstrap" => group = Some("bootstrap".into()),
-            "--group=postgres" => group = Some("postgres".into()),
+            "--group" => group = args.next(),
+            _ if arg.starts_with("--group=") => group = Some(arg["--group=".len()..].into()),
             "--topology" => assert_eq!(args.next().as_deref(), Some("all")),
+            "--topology=all" => (),
             "--parent-death-child" => {
                 let pg = localpg::Postgres::start(args.next().expect("cluster directory")).unwrap();
                 let runtime = rust_starter_production::app::runtime().unwrap();
@@ -46,25 +48,40 @@ fn main() -> ExitCode {
                 }
             }
             "--list" => {
-                println!("bootstrap\npostgres");
+                println!("{}", GROUPS.join("\n"));
                 return ExitCode::SUCCESS;
             }
             _ => panic!("unknown harness argument"),
         }
     }
+    assert!(
+        group.as_deref().is_none_or(|g| GROUPS.contains(&g)),
+        "unknown group"
+    );
+    let selected = |name: &str| group.as_deref().is_none_or(|g| g == name);
     let runtime = rust_starter_production::app::runtime().unwrap();
     runtime.block_on(async {
         let mut cluster = support::cluster::Cluster::start().await;
-        if group.as_deref().is_none_or(|g| g == "bootstrap") {
+        if selected("bootstrap") {
             wire::bootstrap(&cluster).await;
         }
-        if group.as_deref().is_none_or(|g| g == "postgres") {
+        if selected("sessions") {
+            sessions::cases(&cluster).await;
+        }
+        if selected("durability") {
+            durability::cases(&cluster).await;
+        }
+        if selected("races") {
+            races::cases(&cluster).await;
+        }
+        // Last: it stops and restarts the cluster.
+        if selected("postgres") {
             postgres::cases(&mut cluster).await;
         }
         cluster.stop().await;
     });
     runtime.shutdown_timeout(Duration::from_secs(2));
-    if group.as_deref().is_none_or(|g| g == "postgres") {
+    if selected("postgres") {
         postgres::parent_death();
     }
     ExitCode::SUCCESS

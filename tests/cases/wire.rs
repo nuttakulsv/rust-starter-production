@@ -79,6 +79,25 @@ pub async fn bootstrap(cluster: &Cluster) {
         json["components"]["securitySchemes"]["bearer"]["scheme"],
         "bearer"
     );
+    // Private paths authenticate before routing: 401 without a bearer, 404
+    // with a valid one.
+    let response = client
+        .get(starter.public("/unknown%2Fpath"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    assert_eq!(response.headers()["www-authenticate"], "Bearer");
+    let pair: Value = client
+        .post(starter.public("/v1/auth/register"))
+        .json(&serde_json::json!({"email": "wire@example.com", "password": "correct-horse-battery", "name": "Wire"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bearer = format!("Bearer {}", pair["accessToken"].as_str().unwrap());
     for (method, path, code, status) in [
         (
             reqwest::Method::GET,
@@ -97,6 +116,7 @@ pub async fn bootstrap(cluster: &Cluster) {
         let response = client
             .request(method, starter.public(path))
             .header("x-request-id", "web.42")
+            .header("authorization", &bearer)
             .send()
             .await
             .unwrap();

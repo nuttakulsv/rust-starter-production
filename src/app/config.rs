@@ -1,13 +1,10 @@
 use crate::{
     httpx::validate::{Validation, normalize_email, strip, utf16_length},
     postgres::DatabaseConfig,
+    token::{load_private_key, load_public_keys},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use ed25519_dalek::{SigningKey, VerifyingKey, pkcs8::DecodePrivateKey};
 use ipnet::IpNet;
 use reqwest::Url;
-use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fmt, net::IpAddr, path::Path, time::Duration};
 use tracing::Level;
 
@@ -289,49 +286,6 @@ fn valid_origin(value: &str) -> bool {
     http_url(value).is_some_and(|url| url.path() == "/")
 }
 
-fn valid_private_key(path: &str) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .is_some_and(|pem| SigningKey::from_pkcs8_pem(&pem).is_ok())
-}
-
-fn valid_public_keys(path: &str) -> bool {
-    let Ok(bytes) = std::fs::read(path) else {
-        return false;
-    };
-    let Ok(set) = serde_json::from_slice::<Value>(&bytes) else {
-        return false;
-    };
-    set["keys"].as_array().is_some_and(|keys| {
-        keys.iter().all(|key| {
-            if key["kty"] != "OKP"
-                || key["crv"] != "Ed25519"
-                || key.get("d").is_some()
-                || key.get("alg").is_some_and(|v| v != "EdDSA" && v != "")
-                || key.get("use").is_some_and(|v| v != "sig" && v != "")
-            {
-                return false;
-            }
-            let Some(x) = key["x"].as_str() else {
-                return false;
-            };
-            let Ok(bytes) = URL_SAFE_NO_PAD.decode(x) else {
-                return false;
-            };
-            let Ok(bytes) = <[u8; 32]>::try_from(bytes) else {
-                return false;
-            };
-            if VerifyingKey::from_bytes(&bytes).is_err() {
-                return false;
-            }
-            let thumbprint = URL_SAFE_NO_PAD.encode(Sha256::digest(format!(
-                r#"{{"crv":"Ed25519","kty":"OKP","x":"{x}"}}"#
-            )));
-            key.get("kid").is_none_or(|v| v == "" || v == &thumbprint)
-        })
-    })
-}
-
 fn read_dotenv(path: &Path) -> (HashMap<String, String>, Vec<String>) {
     let mut values = HashMap::new();
     let mut errors = Vec::new();
@@ -544,13 +498,13 @@ impl Config {
             let public = r.value("JWT_PUBLIC_KEYS_FILE", "");
             if private.is_empty() {
                 r.fail("JWT_PRIVATE_KEY_FILE", "is required for all and identity (PKCS#8 PEM Ed25519; JWT_SECRET is unsupported)");
-            } else if !valid_private_key(&private) {
+            } else if load_private_key(&private).is_err() {
                 r.fail(
                     "JWT_PRIVATE_KEY_FILE",
                     "must contain a readable PKCS#8 PEM Ed25519 private key",
                 );
             }
-            if !public.is_empty() && !valid_public_keys(&public) {
+            if !public.is_empty() && load_public_keys(&public).is_err() {
                 r.fail(
                     "JWT_PUBLIC_KEYS_FILE",
                     "must contain a readable Ed25519 public JWK set",

@@ -9,3 +9,15 @@ Go design §7	operational routes, graceful readiness, management isolation	wire:
 Go design §7	migrations idempotent/concurrent/checksum drift/rollback/history	postgres::cases	001_init.sql
 Rust design §5	DB-down readiness, persistence	postgres::cases	-
 Rust design §5	parent-death cleanup	postgres::parent_death	-
+Go token_test.go	issue/verify, wire claims, 60 s skew, tampered/other key/alg none/unknown or missing kid/missing exp, iat, ver/invalid sub and role/refresh token as bearer	token::tests::issue_verify_and_rejections	-
+Go token_test.go	PKCS#8 PEM, JWKS public-only rotation set, private/alg/kid rejection	token::tests::jwks_rotation_and_pem	-
+Go token_test.go	bearer header forms, public paths ignore Authorization, auth before routing, admin role 403	token::bearer::tests	-
+Go password_test.go	Spring PHC fixtures, Thai sara am, malformed and re-parameterised hashes, salt	identity::password::tests::spring_fixtures_and_round_trip	Spring Argon2 PHC strings
+Go password_test.go + Rust design §4	hash gate full/timeout/cancelled waiter/running hash keeps slot/recovery	identity::password::tests::gate_capacity_cancellation_and_recovery	-
+Go routes_test.go	register normalisation and validation order, refresh token untrimmed	identity::routes::tests::register_validation_and_normalisation	-
+Go routes_test.go	validation before business calls, hash capacity 503 + Retry-After	identity::routes::tests::validation_precedes_business_calls_and_capacity_is_503	-
+Go sessions_test.go	registration/login, rotation/replay/logout/families, bearer rejections, signed/expired/version claims, validation, password change	sessions::cases	-
+Go platform_test.go	unknown private path 401 without bearer, 404 with one	sessions::unknown_routes_after_authentication, wire::bootstrap	fixtures/wire.json
+Go durability_test.go	JWKS, refresh digest, expiry/revocation precedence, cleanup, issuance rollback, admin seed + metric hooks, concurrent seed	durability::cases	-
+Rust design §3	replay commit failure gives no 401 and no count; cancel after claim keeps the token usable	durability::replay_commit_failure, durability::cancellation_before_commit	-
+Go concurrency_test.go	12 parallel refreshes, replay/logout/password-change races 15 rounds, 12 parallel registrations, two issuer processes	races::cases	-
