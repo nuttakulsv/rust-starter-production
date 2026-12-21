@@ -77,6 +77,14 @@ impl Default for Metrics {
         ] {
             registry.register(collector).expect("unique metric");
         }
+        // CPU, resident memory, open file descriptors and start time; the
+        // crate reads them from /proc, so they exist only on Linux.
+        #[cfg(target_os = "linux")]
+        registry
+            .register(Box::new(
+                prometheus::process_collector::ProcessCollector::for_self(),
+            ))
+            .expect("unique metric");
         Self {
             registry,
             requests,
