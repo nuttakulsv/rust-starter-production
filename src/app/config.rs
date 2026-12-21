@@ -15,6 +15,16 @@ pub enum Target {
     Identity,
 }
 
+impl Target {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Api => "api",
+            Self::Identity => "identity",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppEnv {
     Dev,
@@ -32,6 +42,7 @@ pub struct Config {
     pub app_env: AppEnv,
     pub target: Target,
     pub bind_address: IpAddr,
+    pub management_bind_address: IpAddr,
     pub port: u16,
     pub management_port: u16,
     pub log_level: Level,
@@ -67,6 +78,7 @@ impl fmt::Debug for Config {
             .field("app_env", &self.app_env)
             .field("target", &self.target)
             .field("bind_address", &self.bind_address)
+            .field("management_bind_address", &self.management_bind_address)
             .field("port", &self.port)
             .field("management_port", &self.management_port)
             .finish_non_exhaustive()
@@ -403,6 +415,20 @@ impl Config {
                 r.fail("BIND_ADDRESS", "must be an IP address");
                 IpAddr::from([0, 0, 0, 0])
             });
+        // Metrics and health stay on loopback in development; in production
+        // the deployment network decides who reaches them.
+        let management_default = if app_env == AppEnv::Dev {
+            "127.0.0.1"
+        } else {
+            "0.0.0.0"
+        };
+        let management_bind_address = r
+            .value("MANAGEMENT_BIND_ADDRESS", management_default)
+            .parse()
+            .unwrap_or_else(|_| {
+                r.fail("MANAGEMENT_BIND_ADDRESS", "must be an IP address");
+                IpAddr::from([127, 0, 0, 1])
+            });
         let log_level = r.level("LOG_LEVEL", &r.value("LOG_LEVEL", "INFO"));
         let http_log_level =
             (r.lookup)("LOGGING_LEVEL_HTTP").map(|v| r.level("LOGGING_LEVEL_HTTP", &v));
@@ -544,6 +570,7 @@ impl Config {
             app_env,
             target,
             bind_address,
+            management_bind_address,
             port,
             management_port,
             log_level,
@@ -609,6 +636,7 @@ mod tests {
         assert_eq!(c.target, Target::All);
         assert_eq!((c.port, c.management_port), (8080, 8081));
         assert_eq!(c.bind_address, IpAddr::from([0, 0, 0, 0]));
+        assert_eq!(c.management_bind_address, IpAddr::from([127, 0, 0, 1]));
         assert_eq!(c.log_level, Level::INFO);
         assert_eq!(c.database.max_connections, 10);
         assert_eq!(c.access_token_ttl, Duration::from_secs(900));
@@ -670,6 +698,7 @@ mod tests {
             assert_eq!(c.target, Target::Api);
             assert_eq!((c.port, c.management_port), (1234, 1235));
             assert_eq!(c.bind_address, IpAddr::from([127, 0, 0, 1]));
+            assert_eq!(c.management_bind_address, IpAddr::from([0, 0, 0, 0]));
             assert_eq!(c.log_level, Level::DEBUG);
             assert_eq!(c.database.username, "user");
             assert_eq!(c.database.password, "secret");
@@ -732,6 +761,7 @@ mod tests {
             ("SHUTDOWN_PROPAGATION_DELAY", "-1s"),
             ("INTERNAL_TOKEN", "secret-token"),
             ("BIND_ADDRESS", "not-an-ip"),
+            ("MANAGEMENT_BIND_ADDRESS", "localhost"),
             ("MANAGEMENT_TRACING_SAMPLING_PROBABILITY", "NaN"),
             ("MANAGEMENT_TRACING_ENABLED", "maybe"),
         ];

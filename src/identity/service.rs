@@ -23,7 +23,7 @@ pub struct Service {
     pub(super) pool: PgPool,
     issuer: Issuer,
     refresh_ttl: TimeDelta,
-    pub(super) passwords: HashGate,
+    pub passwords: HashGate,
     dummy_hash: String,
     metrics: Metrics,
 }

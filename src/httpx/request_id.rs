@@ -27,18 +27,30 @@ impl Extractor for Headers<'_> {
     }
 }
 
-pub fn request_id(headers: &HeaderMap, active: Option<&Context>) -> RequestId {
-    if let Some(id) = headers.get("x-request-id").and_then(|h| h.to_str().ok())
-        && safe_request_id(id)
-    {
+/// The caller's X-Request-Id, when it is safe to echo and log.
+pub fn given(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-request-id")
+        .and_then(|h| h.to_str().ok())
+        .filter(|id| safe_request_id(id))
+}
+
+/// The W3C trace context a request continues, if it sent a valid one.
+pub fn parent(headers: &HeaderMap) -> Context {
+    TraceContextPropagator::new().extract(&Headers(headers))
+}
+
+/// The caller's id, else the trace id it continues, else a new one. Once
+/// the server span exists, `observe::instrument` replaces a fallback with
+/// that span's trace id.
+pub fn request_id(headers: &HeaderMap) -> RequestId {
+    if let Some(id) = given(headers) {
         return RequestId(id.into());
     }
-    let extracted = TraceContextPropagator::new().extract(&Headers(headers));
-    for context in active.into_iter().chain(std::iter::once(&extracted)) {
-        let span = context.span();
-        if span.span_context().is_valid() {
-            return RequestId(span.span_context().trace_id().to_string());
-        }
+    let parent = parent(headers);
+    let span = parent.span();
+    if span.span_context().is_valid() {
+        return RequestId(span.span_context().trace_id().to_string());
     }
     RequestId(Uuid::new_v4().simple().to_string())
 }
@@ -58,14 +70,14 @@ mod tests {
         );
         headers.append("x-request-id", HeaderValue::from_static("web.42:_-"));
         headers.append("x-request-id", HeaderValue::from_static("second"));
-        assert_eq!(request_id(&headers, None).0, "web.42:_-");
+        assert_eq!(request_id(&headers).0, "web.42:_-");
         headers.insert("x-request-id", HeaderValue::from_static("invalid space"));
-        assert_eq!(request_id(&headers, None).0, trace);
+        assert_eq!(request_id(&headers).0, trace);
         headers.insert(
             "traceparent",
             HeaderValue::from_static("00-00000000000000000000000000000000-b7ad6b7169203331-01"),
         );
-        let generated = request_id(&headers, None).0;
+        let generated = request_id(&headers).0;
         assert_eq!(generated.len(), 32);
         assert!(
             generated

@@ -2,6 +2,8 @@
 mod durability;
 #[path = "cases/limits.rs"]
 mod limits;
+#[path = "cases/observability.rs"]
+mod observability;
 #[path = "cases/postgres.rs"]
 mod postgres;
 #[path = "cases/races.rs"]
@@ -10,13 +12,15 @@ mod races;
 mod security;
 #[path = "cases/sessions.rs"]
 mod sessions;
+#[path = "cases/shutdown.rs"]
+mod shutdown;
 #[path = "cases/split.rs"]
 mod split;
 mod support;
 #[path = "cases/wire.rs"]
 mod wire;
 
-const GROUPS: [&str; 9] = [
+const GROUPS: [&str; 11] = [
     "bootstrap",
     "postgres",
     "sessions",
@@ -26,6 +30,8 @@ const GROUPS: [&str; 9] = [
     "security",
     "limits",
     "split",
+    "observability",
+    "shutdown",
 ];
 
 use std::{io::Write, process::ExitCode, time::Duration};
@@ -117,6 +123,12 @@ fn main() -> ExitCode {
             }
             if only("split", Topology::Split) {
                 split::cases(&cluster).await;
+            }
+            if selected("observability") {
+                observability::cases(&cluster, topology).await;
+            }
+            if only("shutdown", Topology::All) {
+                shutdown::cases(&cluster).await;
             }
         }
         // Last: it stops and restarts the cluster.

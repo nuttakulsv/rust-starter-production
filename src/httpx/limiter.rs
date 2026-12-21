@@ -13,17 +13,26 @@ use std::{
     collections::HashMap,
     hash::{BuildHasher, RandomState},
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::task::JoinHandle;
 
 const SHARDS: usize = 64;
+/// Client keys per shard and minute: 262,144 in all.
 const SHARD_CAPACITY: usize = 4096;
+/// Extra /24 and /48 keys per shard once it is full of client keys.
+const COARSE_CAPACITY: usize = 1024;
 
-/// `None` is the shard's shared overflow bucket: once a shard holds
-/// `SHARD_CAPACITY` keys in a minute, a flood of fresh addresses competes for
-/// that one budget instead of locking anyone out or growing the map.
-type Key = Option<IpAddr>;
+/// A masked network with its prefix length, so a /24 never collides with a
+/// /32 of the same addresses. `None` is the shared overflow bucket, the last
+/// resort once the coarse keys fill up too (an attacker holding tens of
+/// thousands of /48s): new clients share one budget rather than being turned
+/// away.
+type Key = Option<IpNet>;
 
 #[derive(Clone, Copy, Default)]
 struct Counts {
@@ -48,19 +57,31 @@ impl Shard {
 
 pub struct Limiter {
     shards: [Mutex<Shard>; SHARDS],
+    /// Fine and coarse keys per shard; tests shrink them.
+    capacity: [usize; 2],
+    rejected: AtomicU64,
     seed: RandomState,
     max: u32,
     auth_max: u32,
     trusted: Vec<IpNet>,
 }
 
-/// IPv6 is counted per /64, the block one subscriber is usually given; per
-/// address, one host could rotate through billions of keys.
-fn rate_key(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
-        v4 => v4,
-    }
+fn prefix(ip: IpAddr, v4: u8, v6: u8) -> IpNet {
+    let length = if ip.is_ipv6() { v6 } else { v4 };
+    IpNet::new(ip, length).expect("valid prefix length").trunc()
+}
+
+/// IPv4 per address, IPv6 per /64, the block one subscriber is usually
+/// given; per address, one host could rotate through billions of keys.
+fn rate_key(ip: IpAddr) -> Key {
+    Some(prefix(ip, 32, 64))
+}
+
+/// A new client whose shard is full counts under its /24 or /48: a flood of
+/// fresh addresses from one network collapses into a few keys and cannot use
+/// up every other newcomer's budget.
+fn coarse_key(ip: IpAddr) -> Key {
+    Some(prefix(ip, 24, 48))
 }
 
 fn is_auth_route(path: &str) -> bool {
@@ -79,6 +100,8 @@ impl Limiter {
     pub fn new(max: u32, auth_max: u32, trusted: Vec<IpNet>) -> Self {
         Self {
             shards: std::array::from_fn(|_| Mutex::default()),
+            capacity: [SHARD_CAPACITY, COARSE_CAPACITY],
+            rejected: AtomicU64::new(0),
             seed: RandomState::new(),
             max,
             auth_max,
@@ -92,7 +115,7 @@ impl Limiter {
 
     /// Starts from the socket peer and walks X-Forwarded-For from the right
     /// only while the current hop is a trusted proxy.
-    fn client_ip(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> Key {
+    fn client_ip(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> Option<IpAddr> {
         let mut ip = peer?.to_canonical();
         let hops: Vec<&str> = headers
             .get_all("x-forwarded-for")
@@ -111,28 +134,48 @@ impl Limiter {
         Some(ip)
     }
 
-    /// Charges the general budget first, then the auth one; both counters
-    /// change in one critical section.
-    fn hit(&self, ip: Key, auth: bool, minute: u64) -> bool {
-        let mut key = ip.map(rate_key);
+    /// The client's own key, else its /24 or /48, else the overflow bucket.
+    fn hit(&self, ip: Option<IpAddr>, auth: bool, minute: u64) -> bool {
+        let [fine, coarse] = self.capacity;
+        if let Some(ip) = ip {
+            if let Some(allowed) = self.count(rate_key(ip), fine, auth, minute) {
+                return allowed;
+            }
+            if let Some(allowed) = self.count(coarse_key(ip), fine + coarse, auth, minute) {
+                return allowed;
+            }
+        }
+        self.count(None, usize::MAX, auth, minute)
+            .expect("the overflow bucket is never full")
+    }
+
+    /// Charges `key` in its own shard, general budget first, both counters in
+    /// one critical section; `None` if the key is new and the shard already
+    /// holds `capacity` keys this minute.
+    fn count(&self, key: Key, capacity: usize, auth: bool, minute: u64) -> Option<bool> {
         let index = self.seed.hash_one(key) as usize % SHARDS;
         let mut shard = self.shards[index].lock().expect("rate shard");
         shard.advance(minute);
-        if !shard.counts.contains_key(&key) && shard.counts.len() >= SHARD_CAPACITY {
-            key = None;
+        if !shard.counts.contains_key(&key) && shard.counts.len() >= capacity {
+            return None;
         }
         let counts = shard.counts.entry(key).or_default();
         if counts.general >= self.max {
-            return false;
+            return Some(false);
         }
         counts.general += 1;
         if auth {
             if counts.auth >= self.auth_max {
-                return false;
+                return Some(false);
             }
             counts.auth += 1;
         }
-        true
+        Some(true)
+    }
+
+    /// Requests refused with 429 since start.
+    pub fn rejections(&self) -> u64 {
+        self.rejected.load(Ordering::Relaxed)
     }
 
     /// Drops the counts of shards no request has touched since an older minute.
@@ -143,20 +186,17 @@ impl Limiter {
         }
     }
 
-    /// Sweeps once a minute until the limiter is dropped with its router.
-    pub fn spawn_sweeper(self: &Arc<Self>) {
-        let limiter = Arc::downgrade(self);
+    /// Sweeps once a minute until the caller aborts it at shutdown.
+    pub fn spawn_sweeper(self: &Arc<Self>) -> JoinHandle<()> {
+        let limiter = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             tick.tick().await;
             loop {
                 tick.tick().await;
-                let Some(limiter) = limiter.upgrade() else {
-                    return;
-                };
                 limiter.sweep();
             }
-        });
+        })
     }
 }
 
@@ -173,6 +213,7 @@ pub async fn limit(State(limiter): State<Arc<Limiter>>, request: Request, next: 
     if limiter.hit(limiter.client_ip(peer, request.headers()), auth, now / 60) {
         return next.run(request).await;
     }
+    limiter.rejected.fetch_add(1, Ordering::Relaxed);
     (
         [(header::RETRY_AFTER, (60 - now % 60).to_string())],
         Problem::new(
@@ -191,7 +232,7 @@ mod tests {
     use axum::{Router, body::Body, middleware, routing::any};
     use tower::ServiceExt;
 
-    fn ip(s: &str) -> Key {
+    fn ip(s: &str) -> Option<IpAddr> {
         Some(s.parse().unwrap())
     }
 
@@ -269,57 +310,51 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_per_64_and_overflow_instead_of_rejection() {
+    fn ipv6_per_64_and_coarse_keys_then_overflow_when_full() {
         let limiter = Limiter::new(2, 2, Vec::new());
         // Rotating the low 64 bits must not buy a fresh budget.
         assert!(limiter.hit(ip("2001:db8::1"), false, 1));
         assert!(limiter.hit(ip("2001:db8::2"), false, 1));
         assert!(!limiter.hit(ip("2001:db8::ffff:1"), false, 1));
-        assert!(limiter.hit(ip("2001:db8:0:1::1"), false, 1));
-        // Fill one shard; a new client then shares its overflow budget.
-        let index = |key: Key| limiter.seed.hash_one(key) as usize % SHARDS;
-        let mut filled = 0;
-        let mut fresh = (0u32..).map(|i| Some(IpAddr::from((0xc600_0000 | i).to_be_bytes())));
-        {
-            let mut shard = limiter.shards[0].lock().unwrap();
-            shard.advance(1);
-            for i in 0u32.. {
-                let key = Some(IpAddr::from((0x0a00_0000 | i).to_be_bytes()));
-                if index(key) == 0 && !shard.counts.contains_key(&key) {
-                    shard.counts.insert(key, Counts::default());
-                    filled += 1;
-                    if filled == SHARD_CAPACITY {
-                        break;
-                    }
-                }
-            }
+        assert!(limiter.hit(ip("2001:db8:0:1::1"), false, 1), "another /64");
+        // Once the shards are full, a newcomer is counted under its /24 or
+        // /48: one network's flood of fresh addresses shares one budget,
+        // other networks keep theirs.
+        let mut limiter = Limiter::new(2, 2, Vec::new());
+        limiter.capacity = [0, 64];
+        for (address, allowed) in [
+            ("198.51.100.1", true),
+            ("198.51.100.2", true),
+            ("198.51.100.3", false),
+            ("203.0.113.9", true),
+            ("2001:db8:1:2::1", true),
+            ("2001:db8:1:3::1", true),
+            ("2001:db8:1:4::1", false),
+            ("2001:db8:2::1", true),
+        ] {
+            assert_eq!(limiter.hit(ip(address), false, 1), allowed, "{address}");
         }
-        let newcomer = fresh.find(|key| index(*key) == 0).unwrap();
-        let another = fresh.find(|key| index(*key) == 0).unwrap();
-        assert!(limiter.hit(newcomer, false, 1), "admitted via overflow");
-        {
-            let shard = limiter.shards[0].lock().unwrap();
-            assert!(!shard.counts.contains_key(&newcomer));
-            assert_eq!(shard.counts[&None].general, 1);
+        // With the coarse keys full as well, newcomers share the overflow
+        // budget instead of being refused outright.
+        let mut limiter = Limiter::new(2, 2, Vec::new());
+        limiter.capacity = [0, 0];
+        for (address, allowed) in [
+            ("198.51.100.1", true),
+            ("203.0.113.9", true),
+            ("192.0.2.1", false),
+        ] {
+            assert_eq!(limiter.hit(ip(address), false, 1), allowed, "{address}");
         }
-        assert!(limiter.hit(another, false, 1));
-        // The overflow budget is shared, and exhausted for every newcomer.
-        assert!(!limiter.hit(newcomer, false, 1));
-        // Established keys keep their own budget.
-        let established = *limiter.shards[0]
-            .lock()
-            .unwrap()
-            .counts
-            .keys()
-            .find(|k| k.is_some())
-            .unwrap();
-        assert!(limiter.hit(established, false, 1));
-        // The next minute starts empty.
-        assert!(limiter.hit(newcomer, false, 2));
-        assert!(!limiter.shards[0].lock().unwrap().counts.contains_key(&None));
-        // A sweep empties shards left on an old minute.
+        // The next minute starts empty, and a sweep empties shards left on
+        // an old minute.
+        assert!(limiter.hit(ip("192.0.2.1"), false, 2));
         limiter.sweep();
-        assert!(limiter.shards[0].lock().unwrap().counts.is_empty());
+        assert!(
+            limiter
+                .shards
+                .iter()
+                .all(|shard| shard.lock().unwrap().counts.is_empty())
+        );
     }
 
     #[test]
