@@ -3,6 +3,18 @@
 [advisories]
 # Every RustSec vulnerability and unmaintained notice fails; so does a yanked version.
 yanked = "deny"
+# Each exception says why it does not apply and what removes it; review them
+# when Dependabot proposes jwt-compact, sqlx or ed25519-dalek updates.
+ignore = [
+  # curve25519-dalek 4.1.3 (via ed25519-dalek 2, which jwt-compact 0.8 needs):
+  # the bug is in the AVX-512 backend, which 4.x selects only on a nightly
+  # compiler. CI and the Dockerfile build with stable. Worst case is a valid
+  # signature rejected, not a forgery. Fixed in curve25519-dalek >= 5.1.
+  { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend needs nightly; built on stable" },
+  # chrono is unmaintained, with no release to move to; sqlx and jwt-compact
+  # depend on it. Informational, not a vulnerability.
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained notice; required by sqlx and jwt-compact" },
+]
 
 [licenses]
 # Exactly what the locked graph needs (cargo metadata); add one only after reading it.
