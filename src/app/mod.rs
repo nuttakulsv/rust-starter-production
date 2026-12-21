@@ -3,13 +3,18 @@ pub mod dev_key;
 pub mod health;
 pub mod serve;
 
-use crate::{httpx, postgres};
-use axum::{Router, routing::get};
+use crate::{
+    httpx, identity, postgres,
+    token::{self, bearer::Bearer},
+};
+use axum::{Router, middleware, routing::get};
 use config::{AppEnv, Config, Target};
 use health::Health;
+use sqlx::PgPool;
 use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 use tokio::net::TcpListener;
@@ -31,19 +36,71 @@ pub fn init_logging(config: &Config) {
     std::panic::set_hook(Box::new(|_| tracing::error!("Unhandled panic")));
 }
 
-pub fn routers(config: &Config, health: Health) -> (Router, Router) {
+/// The local session backend and the bearer check of a process that owns
+/// the signing key (`all` and `identity`).
+pub struct Auth {
+    pub sessions: identity::Sessions,
+    pub bearer: Bearer,
+}
+
+async fn local_identity(config: &Config, pool: PgPool) -> Result<Auth, RunError> {
+    let key = token::load_private_key(&config.jwt_private_key_file).map_err(RunError::Identity)?;
+    let issuer = token::Issuer::new(key, config.access_token_ttl);
+    let mut keys = vec![issuer.verifying_key()];
+    if !config.jwt_public_keys_file.is_empty() {
+        keys.extend(
+            token::load_public_keys(&config.jwt_public_keys_file).map_err(RunError::Identity)?,
+        );
+    }
+    let service = identity::Service::new(
+        pool.clone(),
+        issuer,
+        config.refresh_token_ttl,
+        config.hash_concurrency as usize,
+        identity::Metrics::default(),
+    )
+    .await
+    .map_err(|_| RunError::Identity("password hashing failed"))?;
+    service
+        .seed_admin(&config.admin_email, &config.admin_password)
+        .await
+        .map_err(|_| RunError::Identity("admin seed failed"))?;
+    Ok(Auth {
+        sessions: identity::Sessions::Local(Arc::new(service)),
+        bearer: Bearer {
+            verifier: Arc::new(token::Verifier::new(keys)),
+            pool,
+        },
+    })
+}
+
+pub fn routers(config: &Config, health: Health, auth: Option<Auth>) -> (Router, Router) {
     let mut public = Router::new()
         .route("/health/live", get(health::live))
-        .route("/health/ready", get(health::ready));
+        .route("/health/ready", get(health::ready))
+        .with_state(health.clone());
     if config.swagger_enabled && config.target != Target::Identity {
         public = public.merge(httpx::docs::routes());
+    }
+    if let Some(Auth { sessions, bearer }) = auth {
+        public = public.route(
+            "/.well-known/jwks.json",
+            get(token::jwks).with_state(bearer.verifier.clone()),
+        );
+        if config.target == Target::All {
+            // Authenticates before routing: an unknown private path without a
+            // bearer is 401, with a valid one 404.
+            public = public.merge(identity::routes::routes(sessions)).layer(
+                middleware::from_fn_with_state(bearer, token::bearer::authenticate),
+            );
+        }
     }
     let management = Router::new()
         .route("/actuator/health", get(health::ready))
         .route("/actuator/health/liveness", get(health::live))
         .route("/actuator/health/readiness", get(health::ready));
     (
-        httpx::router::finish(public.with_state(health.clone()), config.body_limit),
+        httpx::router::finish(public, config.body_limit),
         httpx::router::finish(management.with_state(health), config.body_limit),
     )
 }
@@ -72,6 +129,8 @@ pub enum RunError {
     Migration(#[from] postgres::migrate::MigrationError),
     #[error("database schema check failed")]
     Schema,
+    #[error("identity startup failed: {0}")]
+    Identity(&'static str),
     #[error("listener failed: {0}")]
     Listener(#[from] std::io::Error),
 }
@@ -87,6 +146,11 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     } else {
         postgres::migrate(&pool).await?;
     }
+    let auth = if config.target == Target::Api {
+        None
+    } else {
+        Some(local_identity(&config, pool.clone()).await?)
+    };
     let public = TcpListener::bind(SocketAddr::new(config.bind_address, config.port)).await?;
     let management_address = if config.app_env == AppEnv::Dev {
         IpAddr::from([127, 0, 0, 1])
@@ -97,7 +161,7 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
         TcpListener::bind(SocketAddr::new(management_address, config.management_port)).await?;
     tracing::info!(public = %public.local_addr()?, management = %management.local_addr()?, target = ?config.target, "Listening");
     let health = Health::new(pool.clone());
-    let (main, admin) = routers(&config, health.clone());
+    let (main, admin) = routers(&config, health.clone(), auth);
     let result = serve::serve(
         public,
         management,
@@ -153,7 +217,7 @@ mod tests {
             .connect_lazy_with(config.database.connect_options().unwrap());
         let health = Health::new(pool.clone());
         health.drain();
-        let (public, management) = routers(&config, health.clone());
+        let (public, management) = routers(&config, health.clone(), None);
         for (router, path, expected) in [
             (&public, "/health/live", 200),
             (&public, "/health/ready", 503),
@@ -195,7 +259,7 @@ mod tests {
                 .contains("GET")
         );
         config.swagger_enabled = false;
-        let (public, _) = routers(&config, health);
+        let (public, _) = routers(&config, health, None);
         let response = public
             .oneshot(Request::get("/docs").body(Body::empty()).unwrap())
             .await

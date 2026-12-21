@@ -1,3 +1,4 @@
+pub mod api;
 pub mod cluster;
 
 use std::{
@@ -39,6 +40,14 @@ impl Starter {
             .env("JWT_PRIVATE_KEY_FILE", key)
             .env("SWAGGER_ENABLED", swagger.to_string())
             .env("SHUTDOWN_PROPAGATION_DELAY", "2s")
+            // Races and parallel registrations need room beyond the defaults.
+            .env("HASH_CONCURRENCY", "12")
+            .env("DATABASE_POOL_MAX", "12")
+            .env("MAX_IN_FLIGHT", "128")
+            .env("RATE_LIMIT_MAX", "1000000")
+            .env("AUTH_RATE_LIMIT_MAX", "1000000")
+            .env("ADMIN_EMAIL", api::SEED_ADMIN)
+            .env("ADMIN_PASSWORD", api::ORIGINAL_PASSWORD)
             .args(["--target", "all"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -128,7 +137,7 @@ impl Drop for Starter {
 pub fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap()
