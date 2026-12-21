@@ -1,1 +1,5 @@
-//! rust-starter-production library; filled in by chunk 1.
+#![forbid(unsafe_code)]
+
+pub mod app;
+pub mod httpx;
+pub mod postgres;

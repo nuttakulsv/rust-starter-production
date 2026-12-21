@@ -68,3 +68,8 @@ lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
 strip = "debuginfo"
+
+[[test]]
+name = "e2e"
+path = "tests/e2e.rs"
+harness = false
