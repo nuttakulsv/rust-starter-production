@@ -1,3 +1,4 @@
+use crate::identity::client::Remote;
 use axum::{
     Json,
     extract::State,
@@ -17,6 +18,8 @@ use std::{
 pub struct Health {
     pool: PgPool,
     draining: Arc<AtomicBool>,
+    /// The api target is ready only while identity is.
+    pub identity: Option<Arc<Remote>>,
 }
 
 impl Health {
@@ -24,6 +27,7 @@ impl Health {
         Self {
             pool,
             draining: Arc::new(AtomicBool::new(false)),
+            identity: None,
         }
     }
 
@@ -34,11 +38,18 @@ impl Health {
     pub async fn ready(&self) -> bool {
         !self.draining.load(Ordering::Acquire)
             && tokio::time::timeout(Duration::from_secs(1), async {
-                let mut conn = self.pool.acquire().await?;
-                sqlx::query("SELECT 1").execute(&mut *conn).await
+                let database = async {
+                    let mut conn = self.pool.acquire().await?;
+                    sqlx::query("SELECT 1").execute(&mut *conn).await
+                };
+                database.await.is_ok()
+                    && match &self.identity {
+                        Some(identity) => identity.ready().await,
+                        None => true,
+                    }
             })
             .await
-            .is_ok_and(|r| r.is_ok())
+            .unwrap_or(false)
             && !self.draining.load(Ordering::Acquire)
     }
 }

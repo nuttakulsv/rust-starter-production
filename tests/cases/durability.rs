@@ -1,6 +1,7 @@
 //! Port of Go's test/e2e/durability_test.go, plus the commit-failure and
 //! cancellation cases of the Rust design.
 use crate::support::{
+    Topology,
     api::{Api, ORIGINAL_PASSWORD, Replicas, SEED_ADMIN, expect, expect_pair, unique_email},
     cluster::Cluster,
 };
@@ -19,7 +20,7 @@ use std::{
 };
 
 pub async fn cases(cluster: &Cluster) {
-    let replicas = Replicas::start(cluster).await;
+    let replicas = Replicas::start(cluster, Topology::All).await;
     jwks(&replicas.api).await;
     refresh_digest_expiry_and_cleanup(&replicas).await;
     issuance_rollback(&replicas).await;

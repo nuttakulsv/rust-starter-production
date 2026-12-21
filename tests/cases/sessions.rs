@@ -1,5 +1,6 @@
 //! Port of Go's test/e2e/sessions_test.go.
 use crate::support::{
+    Topology,
     api::{Api, ORIGINAL_PASSWORD, Replicas, bearer, expect, expect_pair, unique_email},
     cluster::Cluster,
 };
@@ -13,8 +14,8 @@ use rust_starter_production::{
 use serde_json::{Value, json};
 use std::time::Duration;
 
-pub async fn cases(cluster: &Cluster) {
-    let replicas = Replicas::start(cluster).await;
+pub async fn cases(cluster: &Cluster, topology: Topology) {
+    let replicas = Replicas::start(cluster, topology).await;
     let api = &replicas.api;
     registration_and_login(api).await;
     rotation_replay_logout_and_independent_families(api).await;
@@ -26,7 +27,8 @@ pub async fn cases(cluster: &Cluster) {
     unknown_routes_after_authentication(api).await;
     replicas.stop(cluster).await;
     println!(
-        "sessions: registration, login, rotation, replay, logout, bearer, claims, validation and password change passed"
+        "sessions [{}]: registration, login, rotation, replay, logout, bearer, claims, validation and password change passed",
+        topology.name()
     );
 }
 

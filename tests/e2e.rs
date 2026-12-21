@@ -10,11 +10,13 @@ mod races;
 mod security;
 #[path = "cases/sessions.rs"]
 mod sessions;
+#[path = "cases/split.rs"]
+mod split;
 mod support;
 #[path = "cases/wire.rs"]
 mod wire;
 
-const GROUPS: [&str; 8] = [
+const GROUPS: [&str; 9] = [
     "bootstrap",
     "postgres",
     "sessions",
@@ -23,9 +25,19 @@ const GROUPS: [&str; 8] = [
     "wire",
     "security",
     "limits",
+    "split",
 ];
 
 use std::{io::Write, process::ExitCode, time::Duration};
+use support::Topology;
+
+fn topology(name: Option<&str>) -> Topology {
+    match name {
+        Some("all") => Topology::All,
+        Some("split") => Topology::Split,
+        _ => panic!("--topology expects all or split"),
+    }
+}
 
 fn main() -> ExitCode {
     if let Some(result) = localpg::dispatch_supervisor() {
@@ -39,12 +51,16 @@ fn main() -> ExitCode {
     }
     let mut args = std::env::args().skip(1);
     let mut group = None;
+    // The public groups run against both, as Go's forPublicTargets.
+    let mut topologies = vec![Topology::All, Topology::Split];
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--group" => group = args.next(),
             _ if arg.starts_with("--group=") => group = Some(arg["--group=".len()..].into()),
-            "--topology" => assert_eq!(args.next().as_deref(), Some("all")),
-            "--topology=all" => (),
+            "--topology" => topologies = vec![topology(args.next().as_deref())],
+            _ if arg.starts_with("--topology=") => {
+                topologies = vec![topology(Some(&arg["--topology=".len()..]))];
+            }
             "--parent-death-child" => {
                 let pg = localpg::Postgres::start(args.next().expect("cluster directory")).unwrap();
                 let runtime = rust_starter_production::app::runtime().unwrap();
@@ -71,39 +87,46 @@ fn main() -> ExitCode {
         group.as_deref().is_none_or(|g| GROUPS.contains(&g)),
         "unknown group"
     );
+    let all = topologies.contains(&Topology::All);
     let selected = |name: &str| group.as_deref().is_none_or(|g| g == name);
     let runtime = rust_starter_production::app::runtime().unwrap();
     runtime.block_on(async {
         let mut cluster = support::cluster::Cluster::start().await;
-        if selected("bootstrap") {
-            wire::bootstrap(&cluster).await;
-        }
-        if selected("sessions") {
-            sessions::cases(&cluster).await;
-        }
-        if selected("durability") {
-            durability::cases(&cluster).await;
-        }
-        if selected("races") {
-            races::cases(&cluster).await;
-        }
-        if selected("wire") {
-            wire::cases(&cluster).await;
-        }
-        if selected("security") {
-            security::cases(&cluster).await;
-        }
-        if selected("limits") {
-            limits::cases(&cluster).await;
+        for &topology in &topologies {
+            let only = |name: &str, only: Topology| topology == only && selected(name);
+            if only("bootstrap", Topology::All) {
+                wire::bootstrap(&cluster).await;
+            }
+            if selected("sessions") {
+                sessions::cases(&cluster, topology).await;
+            }
+            if only("durability", Topology::All) {
+                durability::cases(&cluster).await;
+            }
+            if selected("races") {
+                races::cases(&cluster, topology).await;
+            }
+            if selected("wire") {
+                wire::cases(&cluster, topology).await;
+            }
+            if selected("security") {
+                security::cases(&cluster, topology).await;
+            }
+            if selected("limits") {
+                limits::cases(&cluster, topology).await;
+            }
+            if only("split", Topology::Split) {
+                split::cases(&cluster).await;
+            }
         }
         // Last: it stops and restarts the cluster.
-        if selected("postgres") {
+        if all && selected("postgres") {
             postgres::cases(&mut cluster).await;
         }
         cluster.stop().await;
     });
     runtime.shutdown_timeout(Duration::from_secs(2));
-    if selected("postgres") {
+    if all && selected("postgres") {
         postgres::parent_death();
     }
     ExitCode::SUCCESS

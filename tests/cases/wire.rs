@@ -1,5 +1,5 @@
 use crate::support::{
-    Starter,
+    Starter, Topology,
     api::{
         ALLOWED_ORIGIN, Api, ORIGINAL_PASSWORD, Raw, Replicas, Reply, SEED_ADMIN, bearer, expect,
         send, unique_email,
@@ -245,9 +245,9 @@ pub async fn bootstrap(cluster: &Cluster) {
     println!("bootstrap: listeners, docs/schema, problems, CLI and drain passed");
 }
 
-/// Public parity on two `all` replicas: Go's users_test.go and platform_test.go.
-pub async fn cases(cluster: &Cluster) {
-    let replicas = Replicas::start(cluster).await;
+/// Public parity on two replicas: Go's users_test.go and platform_test.go.
+pub async fn cases(cluster: &Cluster, topology: Topology) {
+    let replicas = Replicas::start(cluster, topology).await;
     let api = &replicas.api;
     user_profile(api).await;
     deleted_user_access_token(&replicas).await;
@@ -257,7 +257,8 @@ pub async fn cases(cluster: &Cluster) {
     body_boundaries(api).await;
     replicas.stop(cluster).await;
     println!(
-        "wire: profile, mass assignment, pagination, routing, request IDs, CORS and body bounds passed"
+        "wire [{}]: profile, mass assignment, pagination, routing, request IDs, CORS and body bounds passed",
+        topology.name()
     );
 }
 

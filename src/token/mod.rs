@@ -1,9 +1,12 @@
 //! Ed25519 access tokens: issuing, verification and the public JWK set.
 pub mod bearer;
+pub mod cache;
 
+use crate::httpx::problem::Problem;
 use axum::{
     Json,
     extract::State,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -28,6 +31,8 @@ pub struct Claims {
 pub enum VerifyError {
     Invalid,
     Expired,
+    /// The api target could not obtain usable keys from identity.
+    Unavailable,
 }
 
 // `iat` and `exp` come from jwt-compact's standard claims; these are the rest.
@@ -58,9 +63,13 @@ pub fn key_id(key: &VerifyingKey) -> String {
 /// Loads previous or future public signing keys from a JWK set. Private
 /// material, other key types and a `kid` other than the thumbprint are rejected.
 pub fn load_public_keys(path: &str) -> Result<Vec<VerifyingKey>, &'static str> {
-    const INVALID: &str = "expected a public Ed25519 JWK set";
     let bytes = std::fs::read(path).map_err(|_| "could not read public keys file")?;
-    let set: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+    public_keys(&bytes)
+}
+
+pub fn public_keys(bytes: &[u8]) -> Result<Vec<VerifyingKey>, &'static str> {
+    const INVALID: &str = "expected a public Ed25519 JWK set";
+    let set: Value = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
     let keys = set["keys"].as_array().ok_or(INVALID)?;
     keys.iter()
         .map(|jwk| {
@@ -155,6 +164,10 @@ impl Verifier {
         }
     }
 
+    pub fn knows(&self, kid: &str) -> bool {
+        self.keys.contains_key(kid)
+    }
+
     /// Checks the pinned EdDSA signature, the required claims and the
     /// timestamps with 60 seconds of skew, in the order Go's verifier does.
     pub fn verify(&self, raw: &str, now: DateTime<Utc>) -> Result<Claims, VerifyError> {
@@ -196,8 +209,46 @@ impl Verifier {
     }
 }
 
-/// `GET /.well-known/jwks.json`: public signing keys only.
-pub async fn jwks(State(verifier): State<Arc<Verifier>>) -> Response {
+/// Trusted keys: the process's own (`all`, `identity`) or identity's
+/// published set, cached (`api`).
+#[derive(Clone)]
+pub enum Keys {
+    Local(Arc<Verifier>),
+    Remote(Arc<cache::RemoteKeys>),
+}
+
+impl Keys {
+    pub async fn verify(&self, raw: &str) -> Result<Claims, VerifyError> {
+        match self {
+            Self::Local(verifier) => verifier.verify(raw, Utc::now()),
+            Self::Remote(cache) => cache.verify(raw, Utc::now()).await,
+        }
+    }
+}
+
+/// 503 for a bearer or JWKS request while identity's keys are unusable.
+pub fn unavailable() -> Response {
+    (
+        [(header::RETRY_AFTER, "1")],
+        Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Identity service unavailable",
+        ),
+    )
+        .into_response()
+}
+
+/// `GET /.well-known/jwks.json`: public signing keys only. The api target
+/// republishes the set it trusts.
+pub async fn jwks(State(keys): State<Keys>) -> Response {
+    let verifier = match keys {
+        Keys::Local(verifier) => verifier,
+        Keys::Remote(cache) => match cache.verifier().await {
+            Some(verifier) => verifier,
+            None => return unavailable(),
+        },
+    };
     Json(verifier.jwks.clone()).into_response()
 }
 

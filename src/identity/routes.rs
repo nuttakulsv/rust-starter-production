@@ -4,14 +4,15 @@ use crate::{
     httpx::{
         json::JsonBody,
         problem::Problem,
+        request_id::RequestId,
         validate::{Validation, normalize_email},
     },
     token::Claims,
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -19,13 +20,19 @@ use serde::Deserialize;
 
 /// The password route relies on the bearer layer in front of the router.
 pub fn routes(sessions: Sessions) -> Router {
-    Router::new()
-        .route("/v1/auth/register", post(register))
-        .route("/v1/auth/login", post(login))
-        .route("/v1/auth/refresh", post(refresh))
-        .route("/v1/auth/logout", post(logout))
+    auth_routes("/v1")
         .route("/v1/users/me/password", post(change_password))
         .with_state(sessions)
+}
+
+/// Register, login, refresh and logout under `prefix`; identity serves the
+/// same handlers privately.
+pub(super) fn auth_routes(prefix: &str) -> Router<Sessions> {
+    Router::new()
+        .route(&format!("{prefix}/auth/register"), post(register))
+        .route(&format!("{prefix}/auth/login"), post(login))
+        .route(&format!("{prefix}/auth/refresh"), post(refresh))
+        .route(&format!("{prefix}/auth/logout"), post(logout))
 }
 
 #[derive(Deserialize)]
@@ -49,7 +56,7 @@ struct RefreshRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ChangePasswordRequest {
+pub(super) struct ChangePasswordRequest {
     current_password: Option<String>,
     new_password: Option<String>,
 }
@@ -119,6 +126,7 @@ fn reply<T: serde::Serialize>(status: StatusCode, result: Result<T, super::Failu
 
 async fn register(
     State(sessions): State<Sessions>,
+    Extension(RequestId(id)): Extension<RequestId>,
     JsonBody(mut body): JsonBody<RegisterRequest>,
 ) -> Result<Response, Box<Problem>> {
     body.validate().finish()?;
@@ -127,11 +135,15 @@ async fn register(
         password: body.password.unwrap_or_default(),
         name: body.name.unwrap_or_default(),
     };
-    Ok(reply(StatusCode::CREATED, sessions.register(input).await))
+    Ok(reply(
+        StatusCode::CREATED,
+        sessions.register(input, &id).await,
+    ))
 }
 
 async fn login(
     State(sessions): State<Sessions>,
+    Extension(RequestId(id)): Extension<RequestId>,
     JsonBody(mut body): JsonBody<LoginRequest>,
 ) -> Result<Response, Box<Problem>> {
     body.validate().finish()?;
@@ -139,25 +151,27 @@ async fn login(
         email: body.email.unwrap_or_default(),
         password: body.password.unwrap_or_default(),
     };
-    Ok(reply(StatusCode::OK, sessions.login(input).await))
+    Ok(reply(StatusCode::OK, sessions.login(input, &id).await))
 }
 
 async fn refresh(
     State(sessions): State<Sessions>,
+    Extension(RequestId(id)): Extension<RequestId>,
     JsonBody(body): JsonBody<RefreshRequest>,
 ) -> Result<Response, Box<Problem>> {
     body.validate().finish()?;
     let raw = body.refresh_token.unwrap_or_default();
-    Ok(reply(StatusCode::OK, sessions.refresh(&raw).await))
+    Ok(reply(StatusCode::OK, sessions.refresh(&raw, &id).await))
 }
 
 async fn logout(
     State(sessions): State<Sessions>,
+    Extension(RequestId(id)): Extension<RequestId>,
     JsonBody(body): JsonBody<RefreshRequest>,
 ) -> Result<Response, Box<Problem>> {
     body.validate().finish()?;
     let raw = body.refresh_token.unwrap_or_default();
-    Ok(match sessions.logout(&raw).await {
+    Ok(match sessions.logout(&raw, &id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(failure) => failure.into_response(),
     })
@@ -165,16 +179,38 @@ async fn logout(
 
 async fn change_password(
     State(sessions): State<Sessions>,
+    Extension(RequestId(id)): Extension<RequestId>,
     claims: Claims,
+    headers: HeaderMap,
     JsonBody(body): JsonBody<ChangePasswordRequest>,
+) -> Result<Response, Box<Problem>> {
+    // The bearer layer has accepted exactly this one header.
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    change_password_for(&sessions, &id, claims, authorization, body).await
+}
+
+pub(super) async fn change_password_for(
+    sessions: &Sessions,
+    request_id: &str,
+    claims: Claims,
+    user_authorization: String,
+    body: ChangePasswordRequest,
 ) -> Result<Response, Box<Problem>> {
     body.validate().finish()?;
     let input = ChangePasswordInput {
         claims,
         current_password: body.current_password.unwrap_or_default(),
         new_password: body.new_password.unwrap_or_default(),
+        user_authorization,
     };
-    Ok(reply(StatusCode::OK, sessions.change_password(input).await))
+    Ok(reply(
+        StatusCode::OK,
+        sessions.change_password(input, request_id).await,
+    ))
 }
 
 #[cfg(test)]

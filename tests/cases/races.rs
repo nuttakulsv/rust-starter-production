@@ -1,6 +1,7 @@
 //! Port of Go's test/e2e/concurrency_test.go. Every race runs to completion
 //! and reports its counts; the group fails at the end if any assertion failed.
 use crate::support::{
+    Topology,
     api::{
         Api, ORIGINAL_PASSWORD, Replicas, Reply, at_once, bearer, expect, expect_pair, spin,
         unique_email,
@@ -14,8 +15,8 @@ use tokio::sync::oneshot;
 const PARALLEL: usize = 12;
 const ROUNDS: usize = 15;
 
-pub async fn cases(cluster: &Cluster) {
-    let replicas = Replicas::start(cluster).await;
+pub async fn cases(cluster: &Cluster, topology: Topology) {
+    let replicas = Replicas::start(cluster, topology).await;
     let api = &replicas.api;
     let mut failures = Vec::new();
     parallel_refresh(api).await;
@@ -29,7 +30,10 @@ pub async fn cases(cluster: &Cluster) {
         "race failures:\n{}",
         failures.join("\n")
     );
-    println!("races: parallel refresh, replay, logout, password change and registration passed");
+    println!(
+        "races [{}]: parallel refresh, replay, logout, password change and registration passed",
+        topology.name()
+    );
 }
 
 fn summary(reply: &Reply) -> String {
