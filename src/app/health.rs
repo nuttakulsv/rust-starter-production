@@ -55,7 +55,7 @@ fn response(up: bool) -> Response {
         .into_response();
     response
         .extensions_mut()
-        .insert(crate::httpx::router::HealthResponse);
+        .insert(crate::httpx::router::Verbatim);
     response
 }
 

@@ -21,3 +21,25 @@ Go platform_test.go	unknown private path 401 without bearer, 404 with one	sessio
 Go durability_test.go	JWKS, refresh digest, expiry/revocation precedence, cleanup, issuance rollback, admin seed + metric hooks, concurrent seed	durability::cases	-
 Rust design §3	replay commit failure gives no 401 and no count; cancel after claim keeps the token usable	durability::replay_commit_failure, durability::cancellation_before_commit	-
 Go concurrency_test.go	12 parallel refreshes, replay/logout/password-change races 15 rounds, 12 parallel registrations, two issuer processes	races::cases	-
+Go users/routes_test.go	pagination defaults, bounds, malformed and repeated values	users::tests::pagination_defaults_bounds_and_malformed_values	-
+Go users/store.go	createdAt in Go's RFC3339Nano (trailing zeros dropped)	users::store::tests::go_timestamps	-
+Go body_test.go	declared and streamed N-1/N/N+1, 413 detail	httpx::body::tests::declared_and_streamed_boundaries	-
+Go cors_test.go	exact and wildcard origins, any port, same origin, preflight, disallowed method, Vary, empty config	httpx::cors::tests::origins_and_preflight, httpx::cors::tests::globs	-
+Go ratelimit_test.go	auth quota with password change, decoded paths, Retry-After	httpx::limiter::tests::auth_quota_decodes_paths_and_includes_password_change	-
+Go ratelimit_test.go	trusted X-Forwarded-For hops, minute window	httpx::limiter::tests::window_and_trusted_hops	-
+Go ratelimit_test.go	IPv6 per /64, full shard uses overflow, established keys keep budget, rollover, sweep	httpx::limiter::tests::ipv6_per_64_and_overflow_instead_of_rejection	-
+Go cors_test.go TestParallelRateLimitHTTP	100 parallel hits at limit 40 admit exactly 40	httpx::limiter::tests::parallel_hits_admit_exactly_the_limit	-
+Go admission_test.go	503 + Retry-After at capacity, exemptions, permit back after panic and dropped request	httpx::admission::tests::capacity_exemptions_and_panic_recovery	-
+Go users_test.go	profile, name-only update (mass assignment), name validation, 100 UTF-16 units, 403/401/400	wire::user_profile	-
+Go users_test.go	deleted user's access token is 401 with challenge	wire::deleted_user_access_token	-
+Go users_test.go	pagination ties, fractional createdAt, defaults, beyond last page, invalid queries	wire::user_pagination	-
+Go platform_test.go	health headers, request IDs, problem request ID, 405 Allow, HEAD, actuator paths on public port	wire::health_routing_and_ids	-
+Go platform_test.go	CORS allowed/denied/preflight, OpenAPI records	wire::cors_and_openapi	-
+Go platform_test.go	body N-1/N/N+1 declared and chunked on the wire, with CORS headers	wire::body_boundaries	-
+Go security_test.go	edited claims, wrong key with trusted kid, alg none, refresh as access, header forms	security::attack_bearer_tokens	-
+Go security_test.go	registration ignores role and id	security::registration_mass_assignment	-
+Go security_test.go	deep JSON, SQL-looking email, identical unknown/wrong-password answers	security::json_and_sql	-
+Go permissions_test.go	API role denied beyond its grants; users queries work under it	security::restricted_api_role	-
+Go platform_test.go TestProductionSettings	auth quota 2, encoded auth path 429 with CORS and Retry-After, docs off	limits::production_settings	-
+Go platform_test.go TestParallelRateLimit	100 simultaneous requests from one IP at limit 40: exactly 40 pass	limits::parallel_rate_limit	-
+Rust task chunk 3	admission full on a real listener: 503 problem with request ID and security headers, health/JWKS exempt, recovery after completion and client disconnect	limits::admission	-

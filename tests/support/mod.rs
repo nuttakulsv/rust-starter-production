@@ -25,6 +25,16 @@ pub struct Starter {
 
 impl Starter {
     pub fn spawn(directory: &std::path::Path, url: &str, swagger: bool) -> Self {
+        Self::spawn_with(directory, url, swagger, &[])
+    }
+
+    /// `env` overrides the test defaults below.
+    pub fn spawn_with(
+        directory: &std::path::Path,
+        url: &str,
+        swagger: bool,
+        env: &[(&str, &str)],
+    ) -> Self {
         let (port, management_port) = free_ports();
         let key = directory.join("key.pem");
         rust_starter_production::app::dev_key::ensure_key(&key).unwrap();
@@ -48,6 +58,8 @@ impl Starter {
             .env("AUTH_RATE_LIMIT_MAX", "1000000")
             .env("ADMIN_EMAIL", api::SEED_ADMIN)
             .env("ADMIN_PASSWORD", api::ORIGINAL_PASSWORD)
+            .env("CORS_ORIGINS", api::ALLOWED_ORIGIN)
+            .envs(env.iter().copied())
             .args(["--target", "all"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

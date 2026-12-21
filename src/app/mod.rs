@@ -4,11 +4,18 @@ pub mod health;
 pub mod serve;
 
 use crate::{
-    httpx, identity, postgres,
+    httpx::{
+        self, admission,
+        body::{self, BodyLimit},
+        cors::{self, Cors},
+        limiter::{self, Limiter},
+    },
+    identity, postgres,
     token::{self, bearer::Bearer},
+    users,
 };
 use axum::{Router, middleware, routing::get};
-use config::{AppEnv, Config, Target};
+use config::{AppEnv, Config, Target, TrustProxy};
 use health::Health;
 use sqlx::PgPool;
 use std::{
@@ -17,7 +24,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Semaphore};
 
 pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
@@ -90,18 +97,54 @@ pub fn routers(config: &Config, health: Health, auth: Option<Auth>) -> (Router, 
         if config.target == Target::All {
             // Authenticates before routing: an unknown private path without a
             // bearer is 401, with a valid one 404.
-            public = public.merge(identity::routes::routes(sessions)).layer(
-                middleware::from_fn_with_state(bearer, token::bearer::authenticate),
-            );
+            public = public
+                .merge(identity::routes::routes(sessions))
+                .merge(users::routes(bearer.pool.clone()))
+                .layer(middleware::from_fn_with_state(
+                    bearer,
+                    token::bearer::authenticate,
+                ));
         }
     }
+    // Inner to outer, as Go's run.go: bearer, rate limit, body limit, CORS,
+    // admission; the edge in `finish` wraps them all.
+    if config.target != Target::Identity {
+        let trusted = if config.trust_proxy == TrustProxy::Native {
+            config.trusted_proxies.clone()
+        } else {
+            Vec::new()
+        };
+        let limiter = Arc::new(Limiter::new(
+            config.rate_limit_max,
+            config.auth_rate_limit_max,
+            trusted,
+        ));
+        limiter.spawn_sweeper();
+        public = public.layer(middleware::from_fn_with_state(limiter, limiter::limit));
+    }
+    public = public.layer(middleware::from_fn_with_state(
+        BodyLimit(config.body_limit),
+        body::limit,
+    ));
+    if config.target != Target::Identity {
+        public = public.layer(middleware::from_fn_with_state(
+            Cors::new(&config.cors_origins),
+            cors::cors,
+        ));
+    }
+    // Outermost business layer: past MAX_IN_FLIGHT a request is refused before
+    // request logging and tracing (to be added inside it) cost anything.
+    public = public.layer(middleware::from_fn_with_state(
+        Arc::new(Semaphore::new(config.max_in_flight as usize)),
+        admission::admit,
+    ));
     let management = Router::new()
         .route("/actuator/health", get(health::ready))
         .route("/actuator/health/liveness", get(health::live))
         .route("/actuator/health/readiness", get(health::ready));
     (
-        httpx::router::finish(public, config.body_limit),
-        httpx::router::finish(management.with_state(health), config.body_limit),
+        httpx::router::finish(public),
+        httpx::router::finish(management.with_state(health)),
     )
 }
 

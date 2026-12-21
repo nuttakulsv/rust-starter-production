@@ -312,7 +312,7 @@ mod tests {
             .try_acquire_many(2)
             .unwrap()
             .forget();
-        let router = finish(routes(Sessions::Local(Arc::new(service))), 102400);
+        let router = finish(routes(Sessions::Local(Arc::new(service))));
         for (body, status, code) in [
             ("{}", 400, "VALIDATION_FAILED"),
             (
