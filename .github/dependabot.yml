@@ -5,6 +5,10 @@ updates:
     schedule: { interval: weekly }
     groups:
       minor-and-patch: { update-types: [minor, patch] }
+    ignore:
+      # jwt-compact 0.8 is built on ed25519-dalek 2; move both together.
+      - dependency-name: ed25519-dalek
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
